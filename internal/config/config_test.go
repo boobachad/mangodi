@@ -1,0 +1,59 @@
+package config_test
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/boobachad/mangodi/internal/config"
+)
+
+const (
+	testDBURL    = "postgres://tomato:tomato_dev_password@127.0.0.1:5432/tomato?sslmode=disable"
+	testRedisURL = "redis://127.0.0.1:6379/0"
+)
+
+func TestLoadDefaults(t *testing.T) {
+	t.Setenv("APP_ENV", "")
+	t.Setenv("PORT", "")
+	t.Setenv("DATABASE_URL", testDBURL)
+	t.Setenv("REDIS_URL", testRedisURL)
+	t.Setenv("JWT_SECRET", "test_jwt_secret_at_least_32_bytes_long")
+
+	cfg, err := config.Load()
+	require.NoError(t, err)
+	assert.Equal(t, "production", cfg.AppEnv)
+	assert.Equal(t, "8080", cfg.Port)
+}
+
+func TestLoadRequiresCoreEnvVarsAndValidTypes(t *testing.T) {
+	setValidBase := func(t *testing.T) {
+		t.Helper()
+		t.Setenv("PORT", "8080")
+		t.Setenv("DATABASE_URL", testDBURL)
+		t.Setenv("REDIS_URL", testRedisURL)
+		t.Setenv("JWT_SECRET", "test_jwt_secret_at_least_32_bytes_long")
+	}
+
+	t.Run("missing DATABASE_URL", func(t *testing.T) {
+		setValidBase(t)
+		t.Setenv("DATABASE_URL", "")
+		_, err := config.Load()
+		require.ErrorContains(t, err, "DATABASE_URL is required")
+	})
+	t.Run("missing JWT_SECRET", func(t *testing.T) {
+		setValidBase(t)
+		t.Setenv("JWT_SECRET", "")
+		_, err := config.Load()
+		require.ErrorContains(t, err, "JWT_SECRET is required")
+	})
+	for _, badPort := range []string{"0", "70000", "abc"} {
+		t.Run("invalid PORT "+badPort, func(t *testing.T) {
+			setValidBase(t)
+			t.Setenv("PORT", badPort)
+			_, err := config.Load()
+			require.ErrorContains(t, err, "PORT must be an integer between 1 and 65535")
+		})
+	}
+}
