@@ -15,10 +15,11 @@ import (
 )
 
 const (
-	requestTimeout     = 15 * time.Second
-	readTimeout        = 15 * time.Second
-	readHeaderTimeout  = 5 * time.Second
-	idleTimeout        = 60 * time.Second
+	requestTimeout    = 15 * time.Second
+	readTimeout       = 15 * time.Second
+	readHeaderTimeout = 5 * time.Second
+	// Keep IdleTimeout strictly above CloudFront's 60s origin keep-alive to prevent FIN/502 races.
+	idleTimeout        = 65 * time.Second
 	healthCheckTimeout = 1 * time.Second
 )
 
@@ -46,11 +47,14 @@ func NewServer(deps Deps) *Server {
 	RegisterErrorHandlers(deps.Logger)
 
 	r := chi.NewRouter()
+	// RequestIDMiddleware runs before RecoverMiddleware so panic logs carry request_id.
+	// OriginVerifyMiddleware runs before ForwardedProtoMiddleware so direct loopback checks
+	// observe raw incoming forwarding headers before X-Forwarded-Proto normalization.
 	r.Use(RequestIDMiddleware)
 	r.Use(RecoverMiddleware(deps.Logger))
 	r.Use(NoStoreMiddleware)
-	r.Use(ForwardedProtoMiddleware)
 	r.Use(OriginVerifyMiddleware(deps.OriginVerifySecret))
+	r.Use(ForwardedProtoMiddleware)
 	r.Use(TimeoutMiddleware(requestTimeout))
 
 	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
@@ -131,6 +135,7 @@ func registerReadyRoute(api huma.API, logger *slog.Logger, check func(ctx contex
 	})
 }
 
+// NewHTTPServer leaves WriteTimeout at 0; standard routes rely on chi's TimeoutMiddleware.
 func NewHTTPServer(addr string, handler http.Handler) *http.Server {
 	return &http.Server{
 		Addr:              addr,

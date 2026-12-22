@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"crypto/subtle"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -16,6 +17,8 @@ import (
 	"github.com/boobachad/mangodi/internal/domain"
 	"github.com/boobachad/mangodi/internal/telemetry"
 )
+
+const maxRequestIDLen = 128
 
 // PublicScheme derives the public URL scheme from CloudFront-Forwarded-Proto
 // with fallback to X-Forwarded-Proto, defaulting to "http".
@@ -32,7 +35,7 @@ func PublicScheme(r *http.Request) string {
 func RequestIDMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqID := strings.TrimSpace(r.Header.Get("X-Request-ID"))
-		if reqID == "" {
+		if !isValidRequestID(reqID) {
 			reqID = uuid.NewString()
 			r.Header.Set("X-Request-ID", reqID)
 		}
@@ -58,7 +61,7 @@ func NoStoreMiddleware(next http.Handler) http.Handler {
 }
 
 // OriginVerifyMiddleware enforces X-Origin-Verify when secret is non-empty,
-// bypassing direct loopback health probes for Docker HEALTHCHECK.
+// bypassing direct loopback health probes without forwarding headers for Docker HEALTHCHECK.
 func OriginVerifyMiddleware(secret string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		if secret == "" {
@@ -66,7 +69,7 @@ func OriginVerifyMiddleware(secret string) func(http.Handler) http.Handler {
 		}
 		expected := []byte(secret)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if (r.URL.Path == "/healthz" || r.URL.Path == "/readyz") && isLoopbackRemote(r.RemoteAddr) {
+			if (r.URL.Path == "/healthz" || r.URL.Path == "/readyz") && isDirectLoopback(r) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -93,23 +96,66 @@ func TimeoutMiddleware(d time.Duration) func(http.Handler) http.Handler {
 func RecoverMiddleware(logger *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cw := &commitTrackingWriter{ResponseWriter: w}
 			defer func(ctx context.Context) {
 				if rec := recover(); rec != nil {
-					if logger != nil {
-						logger.ErrorContext(
-							ctx,
-							"panic recovered",
-							slog.String("request_id", telemetry.RequestIDFromContext(ctx)),
-							slog.Any("panic", rec),
-							slog.String("stack", string(debug.Stack())),
-						)
-					}
-					WriteError(w, http.StatusInternalServerError, domain.ErrCodeInternalError, "internal server error")
+					handleRecoveredPanic(ctx, logger, w, cw, rec)
 				}
 			}(r.Context())
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(cw, r)
 		})
 	}
+}
+
+func handleRecoveredPanic(ctx context.Context, logger *slog.Logger, w http.ResponseWriter, cw *commitTrackingWriter, rec any) {
+	if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
+		panic(rec)
+	}
+	if logger != nil {
+		logger.ErrorContext(
+			ctx,
+			"panic recovered",
+			slog.String("request_id", telemetry.RequestIDFromContext(ctx)),
+			slog.Any("panic", rec),
+			slog.String("stack", string(debug.Stack())),
+		)
+	}
+	if !cw.committed {
+		WriteError(w, http.StatusInternalServerError, domain.ErrCodeInternalError, "internal server error")
+	}
+}
+
+type commitTrackingWriter struct {
+	http.ResponseWriter
+
+	committed bool
+}
+
+func (w *commitTrackingWriter) WriteHeader(code int) {
+	if code < 100 || code >= 200 {
+		w.committed = true
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *commitTrackingWriter) Write(p []byte) (int, error) {
+	w.committed = true
+	return w.ResponseWriter.Write(p)
+}
+
+// Flush marks the response committed so handlers that flush headers before writing
+// do not get JSON error bytes appended on a late panic.
+func (w *commitTrackingWriter) Flush() {
+	w.committed = true
+	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+		return
+	}
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func (w *commitTrackingWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func AuthenticateRequest(r *http.Request, authSvc *auth.Service) (auth.Claims, error) {
@@ -139,6 +185,44 @@ func extractBearerToken(header string) string {
 		return ""
 	}
 	return strings.TrimSpace(header[len(prefix):])
+}
+
+func isValidRequestID(s string) bool {
+	if len(s) == 0 || len(s) > maxRequestIDLen {
+		return false
+	}
+	return strings.IndexFunc(s, isInvalidRequestIDRune) == -1
+}
+
+func isInvalidRequestIDRune(r rune) bool {
+	switch {
+	case r >= 'a' && r <= 'z':
+		return false
+	case r >= 'A' && r <= 'Z':
+		return false
+	case r >= '0' && r <= '9':
+		return false
+	case r == '-' || r == '_' || r == '.':
+		return false
+	default:
+		return true
+	}
+}
+
+func isDirectLoopback(r *http.Request) bool {
+	for _, hdr := range []string{
+		"X-Forwarded-For",
+		"Forwarded",
+		"X-Real-IP",
+		"X-Forwarded-Host",
+		"CloudFront-Forwarded-Proto",
+		"X-Forwarded-Proto",
+	} {
+		if r.Header.Get(hdr) != "" {
+			return false
+		}
+	}
+	return isLoopbackRemote(r.RemoteAddr)
 }
 
 func isLoopbackRemote(remoteAddr string) bool {
