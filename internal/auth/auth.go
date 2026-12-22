@@ -2,7 +2,6 @@ package auth
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -14,7 +13,11 @@ import (
 	"github.com/boobachad/mangodi/internal/domain"
 )
 
-const defaultTokenTTL = 24 * time.Hour
+const (
+	defaultTokenTTL    = 24 * time.Hour
+	jwtClockSkewLeeway = 5 * time.Second
+	minJWTSecretBytes  = 32
+)
 
 type ctxKeyClaims struct{}
 
@@ -34,8 +37,8 @@ type Service struct {
 }
 
 func NewService(secret string) (*Service, error) {
-	if secret == "" {
-		return nil, errors.New("jwt secret is required")
+	if len(secret) < minJWTSecretBytes {
+		return nil, fmt.Errorf("jwt secret must be at least %d bytes", minJWTSecretBytes)
 	}
 	return &Service{secret: []byte(secret)}, nil
 }
@@ -64,16 +67,31 @@ func (s *Service) IssueToken(actorID uuid.UUID, role domain.Role, ttl time.Durat
 	return signed, nil
 }
 
+// VerifyToken requires HS256 and valid sub, role, iat, and exp claims.
 func (s *Service) VerifyToken(tokenStr string) (Claims, error) {
 	if tokenStr == "" {
 		return Claims{}, domain.NewAppError(http.StatusUnauthorized, domain.ErrCodeUnauthorized, "missing authentication token")
 	}
 	parsed := &jwtClaims{}
-	tok, err := jwt.ParseWithClaims(tokenStr, parsed, func(_ *jwt.Token) (any, error) {
-		return s.secret, nil
-	})
+	tok, err := jwt.ParseWithClaims(
+		tokenStr,
+		parsed,
+		func(t *jwt.Token) (any, error) {
+			if t.Method.Alg() != jwt.SigningMethodHS256.Alg() {
+				return nil, fmt.Errorf("unexpected signing method: %s", t.Method.Alg())
+			}
+			return s.secret, nil
+		},
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithExpirationRequired(),
+		jwt.WithIssuedAt(),
+		jwt.WithLeeway(jwtClockSkewLeeway),
+	)
 	if err != nil || !tok.Valid {
 		return Claims{}, domain.NewAppError(http.StatusUnauthorized, domain.ErrCodeUnauthorized, "invalid or expired token")
+	}
+	if parsed.IssuedAt == nil {
+		return Claims{}, domain.NewAppError(http.StatusUnauthorized, domain.ErrCodeUnauthorized, "missing token iat")
 	}
 	actorID, err := uuid.Parse(parsed.Subject)
 	if err != nil {
