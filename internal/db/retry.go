@@ -2,8 +2,10 @@ package db
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"math/big"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -12,21 +14,25 @@ import (
 )
 
 const (
-	sqlStateDeadlockDetected = "40P01"
-	sqlStateLockNotAvailable = "55P03"
-	maxTxRetryAttempts       = 3
-	fixedRetryBackoff        = 25 * time.Millisecond
+	sqlStateDeadlockDetected     = "40P01"
+	sqlStateLockNotAvailable     = "55P03"
+	sqlStateSerializationFailure = "40001"
+	maxTxRetryAttempts           = 3
+	baseRetryBackoff             = 15 * time.Millisecond
+	maxRetryBackoff              = 250 * time.Millisecond
 )
 
 func IsRetryableLockError(err error) bool {
 	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
 		return pgErr.Code == sqlStateDeadlockDetected ||
-			pgErr.Code == sqlStateLockNotAvailable
+			pgErr.Code == sqlStateLockNotAvailable ||
+			pgErr.Code == sqlStateSerializationFailure
 	}
 	return false
 }
 
-// WithTxRetry executes fn in a transaction and retries up to 3 attempts on transient lock errors.
+// WithTxRetry executes fn in a transaction and retries up to 3 attempts
+// on SQLSTATE 40P01, 55P03, or 40001 with capped jittered backoff.
 func WithTxRetry(ctx context.Context, pool *pgxpool.Pool, fn func(context.Context, pgx.Tx) error) error {
 	var lastErr error
 	for attempt := range maxTxRetryAttempts {
@@ -38,11 +44,21 @@ func WithTxRetry(ctx context.Context, pool *pgxpool.Pool, fn func(context.Contex
 		if !IsRetryableLockError(err) || attempt == maxTxRetryAttempts-1 || ctx.Err() != nil {
 			return err
 		}
-		if waitErr := waitBackoff(ctx, fixedRetryBackoff); waitErr != nil {
+		if waitErr := waitBackoff(ctx, retryBackoff(attempt)); waitErr != nil {
 			return err
 		}
 	}
 	return lastErr
+}
+
+func retryBackoff(attempt int) time.Duration {
+	capped := min(baseRetryBackoff<<attempt, maxRetryBackoff)
+	half := capped / 2
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(half)+1))
+	if err != nil {
+		return capped
+	}
+	return half + time.Duration(n.Int64())
 }
 
 func runSingleTx(ctx context.Context, pool *pgxpool.Pool, fn func(context.Context, pgx.Tx) error) error {
