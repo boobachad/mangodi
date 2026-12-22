@@ -1,0 +1,8 @@
+.git
+.env
+.agents
+bin
+docs
+tests
+*.md
+*.zip
