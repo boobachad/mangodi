@@ -15,11 +15,12 @@ func TestConfigLogValueRedactsAllSecrets(t *testing.T) {
 	t.Parallel()
 
 	cfg := config.Config{
-		AppEnv:      "production",
-		Port:        "8080",
-		DatabaseURL: "postgres://user:super_db_pass@db.internal:5432/tomato",
-		RedisURL:    "redis://:super_redis_pass@redis.internal:6379/0",
-		JWTSecret:   "super_jwt_secret_value_32_bytes_min",
+		AppEnv:             "production",
+		Port:               "8080",
+		DatabaseURL:        "postgres://user:super_db_pass@db.internal:5432/tomato",
+		RedisURL:           "redis://:super_redis_pass@redis.internal:6379/0",
+		JWTSecret:          "super_jwt_secret_value_32_bytes_min",
+		OriginVerifySecret: "origin_verify_secret_val",
 	}
 
 	var buf bytes.Buffer
@@ -31,6 +32,7 @@ func TestConfigLogValueRedactsAllSecrets(t *testing.T) {
 		"super_db_pass",
 		"super_redis_pass",
 		"super_jwt_secret_value_32_bytes_min",
+		"origin_verify_secret_val",
 	} {
 		assert.NotContains(t, out, secret)
 	}

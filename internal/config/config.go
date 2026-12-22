@@ -17,26 +17,36 @@ const (
 	defaultPort               = "8080"
 	minPort                   = 1
 	maxPort                   = 65535
+	defaultRateLimitAPIRPM    = 600
 	minJWTSecretLen           = 32
 	defaultAppEnv             = "production"
 	devDefaultPlaceholderHash = "93b2b464398b17dbd7235fa39eef52dce6fb8f407a48ac5b3b48e2fb652b91d6"
 )
 
 type Config struct {
-	AppEnv      string
-	Port        string
-	DatabaseURL string
-	RedisURL    string
-	JWTSecret   string
+	AppEnv             string
+	Port               string
+	DatabaseURL        string
+	RedisURL           string
+	JWTSecret          string
+	RateLimitAPIRPM    int
+	OriginVerifySecret string
 }
 
 func Load() (Config, error) {
+	rpm, err := parsePositiveIntEnv("RATE_LIMIT_API_RPM", defaultRateLimitAPIRPM)
+	if err != nil {
+		return Config{}, err
+	}
+
 	cfg := Config{
-		AppEnv:      strings.ToLower(envOrDefault("APP_ENV", defaultAppEnv)),
-		Port:        envOrDefault("PORT", defaultPort),
-		DatabaseURL: strings.TrimSpace(os.Getenv("DATABASE_URL")),
-		RedisURL:    strings.TrimSpace(os.Getenv("REDIS_URL")),
-		JWTSecret:   strings.TrimSpace(os.Getenv("JWT_SECRET")),
+		AppEnv:             strings.ToLower(envOrDefault("APP_ENV", defaultAppEnv)),
+		Port:               envOrDefault("PORT", defaultPort),
+		DatabaseURL:        strings.TrimSpace(os.Getenv("DATABASE_URL")),
+		RedisURL:           strings.TrimSpace(os.Getenv("REDIS_URL")),
+		JWTSecret:          strings.TrimSpace(os.Getenv("JWT_SECRET")),
+		RateLimitAPIRPM:    rpm,
+		OriginVerifySecret: strings.TrimSpace(os.Getenv("ORIGIN_VERIFY_SECRET")),
 	}
 
 	if err := cfg.validate(); err != nil {
@@ -67,6 +77,8 @@ func (c Config) LogValue() slog.Value {
 		slog.String("database_url", redactSecret(c.DatabaseURL)),
 		slog.String("redis_url", redactSecret(c.RedisURL)),
 		slog.String("jwt_secret", redactSecret(c.JWTSecret)),
+		slog.Int("rate_limit_api_rpm", c.RateLimitAPIRPM),
+		slog.String("origin_verify_secret", redactSecret(c.OriginVerifySecret)),
 	)
 }
 
@@ -115,4 +127,16 @@ func envOrDefault(key, fallback string) string {
 		return fallback
 	}
 	return val
+}
+
+func parsePositiveIntEnv(key string, fallback int) (int, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return 0, fmt.Errorf("%s must be a positive integer", key)
+	}
+	return v, nil
 }

@@ -20,11 +20,15 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("DATABASE_URL", testDBURL)
 	t.Setenv("REDIS_URL", testRedisURL)
 	t.Setenv("JWT_SECRET", "test_jwt_secret_at_least_32_bytes_long")
+	t.Setenv("RATE_LIMIT_API_RPM", "")
+	t.Setenv("ORIGIN_VERIFY_SECRET", "")
 
 	cfg, err := config.Load()
 	require.NoError(t, err)
 	assert.Equal(t, "production", cfg.AppEnv)
 	assert.Equal(t, "8080", cfg.Port)
+	assert.Equal(t, 600, cfg.RateLimitAPIRPM)
+	assert.Empty(t, cfg.OriginVerifySecret)
 }
 
 func TestLoadRequiresCoreEnvVarsAndValidTypes(t *testing.T) {
@@ -34,6 +38,7 @@ func TestLoadRequiresCoreEnvVarsAndValidTypes(t *testing.T) {
 		t.Setenv("DATABASE_URL", testDBURL)
 		t.Setenv("REDIS_URL", testRedisURL)
 		t.Setenv("JWT_SECRET", "test_jwt_secret_at_least_32_bytes_long")
+		t.Setenv("RATE_LIMIT_API_RPM", "600")
 	}
 
 	t.Run("missing DATABASE_URL", func(t *testing.T) {
@@ -47,6 +52,12 @@ func TestLoadRequiresCoreEnvVarsAndValidTypes(t *testing.T) {
 		t.Setenv("JWT_SECRET", "")
 		_, err := config.Load()
 		require.ErrorContains(t, err, "JWT_SECRET is required")
+	})
+	t.Run("invalid RATE_LIMIT_API_RPM", func(t *testing.T) {
+		setValidBase(t)
+		t.Setenv("RATE_LIMIT_API_RPM", "0")
+		_, err := config.Load()
+		require.ErrorContains(t, err, "RATE_LIMIT_API_RPM must be a positive integer")
 	})
 	for _, badPort := range []string{"0", "70000", "abc"} {
 		t.Run("invalid PORT "+badPort, func(t *testing.T) {
