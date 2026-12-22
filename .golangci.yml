@@ -111,3 +111,6 @@ linters:
           - funlen
           - gochecknoglobals
           - gosec
+      - path: 'internal/httpapi/errors\.go'
+        linters:
+          - gochecknoglobals
