@@ -109,3 +109,64 @@ func TestAppErrorMatching(t *testing.T) {
 	assert.Equal(t, domain.ErrCodeValidationError, appErr.Code)
 	assert.NotNil(t, appErr.Details)
 }
+
+func TestCalculateETAPhases(t *testing.T) {
+	t.Parallel()
+
+	// Exact 0.01 deg latitude at equator/Bengaluru ~ 1.11195 km.
+	// Golden travel_sec = round((1.111949266 * 1.3 / 20.0) * 3600) = round(260.196) = 260s.
+	rest := domain.Coords{Lat: 12.9716, Lng: 77.5946}
+	dropoff := domain.Coords{Lat: 12.9816, Lng: 77.5946}
+	riderNear := domain.Coords{Lat: 12.9616, Lng: 77.5946}
+
+	dist := domain.HaversineKM(rest, dropoff)
+	assert.InDelta(t, 1.11195, dist, 0.002)
+	assert.Equal(t, 260, domain.TravelSeconds(dist))
+
+	// PLACED: remaining_prep(600) + avg_first_mile(300) + handover(120) + last_mile(260) = 1280
+	assert.Equal(t, 1280, domain.CalculateETA(domain.ETAInput{
+		Status:               domain.OrderStatusPlaced,
+		RemainingPrepSeconds: 600,
+		Restaurant:           rest,
+		Dropoff:              dropoff,
+	}))
+
+	// READY unassigned: 300 + 120 + 260 = 680
+	assert.Equal(t, 680, domain.CalculateETA(domain.ETAInput{
+		Status:     domain.OrderStatusReady,
+		HasRider:   false,
+		Restaurant: rest,
+		Dropoff:    dropoff,
+	}))
+
+	// READY assigned: max(prep=100, first_mile=260) + 120 + 260 = 640
+	assert.Equal(t, 640, domain.CalculateETA(domain.ETAInput{
+		Status:               domain.OrderStatusReady,
+		HasRider:             true,
+		RemainingPrepSeconds: 100,
+		Restaurant:           rest,
+		Dropoff:              dropoff,
+		Rider:                &riderNear,
+	}))
+
+	// PICKED_UP: last_mile(rider, dropoff) ~ 2.2239 km -> round(520.39) = 520
+	assert.Equal(t, 520, domain.CalculateETA(domain.ETAInput{
+		Status:     domain.OrderStatusPickedUp,
+		HasRider:   true,
+		Restaurant: rest,
+		Dropoff:    dropoff,
+		Rider:      &riderNear,
+	}))
+
+	// DELIVERED & CANCELLED: 0
+	assert.Equal(t, 0, domain.CalculateETA(domain.ETAInput{
+		Status:     domain.OrderStatusDelivered,
+		Restaurant: rest,
+		Dropoff:    dropoff,
+	}))
+	assert.Equal(t, 0, domain.CalculateETA(domain.ETAInput{
+		Status:     domain.OrderStatusCancelled,
+		Restaurant: rest,
+		Dropoff:    dropoff,
+	}))
+}
