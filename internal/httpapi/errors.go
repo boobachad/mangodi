@@ -6,6 +6,8 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"sync"
+	"sync/atomic"
 
 	"github.com/danielgtaylor/huma/v2"
 
@@ -49,21 +51,34 @@ func NewAPIError(status int, code domain.ErrorCode, message string, details ...s
 	}
 }
 
+var (
+	registerErrorHandlersOnce sync.Once
+	errorHandlerLogger        atomic.Pointer[slog.Logger]
+)
+
 // RegisterErrorHandlers overrides huma.NewError* and must run before registering routes.
 func RegisterErrorHandlers(logger *slog.Logger) {
-	huma.NewError = func(status int, msg string, errs ...error) huma.StatusError {
-		return buildAPIErrorWithLog(func(err error) {
-			logInternalError(context.Background(), logger, err)
-		}, status, msg, errs...)
-	}
+	errorHandlerLogger.Store(logger)
+	registerErrorHandlersOnce.Do(func() {
+		huma.NewError = func(status int, msg string, errs ...error) huma.StatusError {
+			return buildAPIErrorWithLog(func(err error) {
+				logInternalError(context.Background(), errorHandlerLogger.Load(), err)
+			}, status, msg, errs...)
+		}
 
-	huma.NewErrorWithContext = func(ctx huma.Context, status int, msg string, errs ...error) huma.StatusError {
-		return buildAPIErrorWithLog(func(err error) {
-			logInternalError(ctx.Context(), logger, err)
-		}, status, msg, errs...)
-	}
+		huma.NewErrorWithContext = func(ctx huma.Context, status int, msg string, errs ...error) huma.StatusError {
+			reqCtx := context.Background()
+			if ctx != nil && ctx.Context() != nil {
+				reqCtx = ctx.Context()
+			}
+			return buildAPIErrorWithLog(func(err error) {
+				logInternalError(reqCtx, errorHandlerLogger.Load(), err)
+			}, status, msg, errs...)
+		}
+	})
 }
 
+// ToHumaError redacts 5xx messages while preserving huma.HeadersError headers on non-5xx errors.
 func ToHumaError(ctx context.Context, logger *slog.Logger, err error) error {
 	if err == nil {
 		return nil
@@ -75,6 +90,10 @@ func ToHumaError(ctx context.Context, logger *slog.Logger, err error) error {
 	}
 
 	if apiErr, ok := errors.AsType[*APIError](err); ok {
+		if apiErr.status >= http.StatusInternalServerError {
+			logInternalError(ctx, logger, apiErr)
+			return redactedServerError(apiErr.status)
+		}
 		if len(headers) > 0 {
 			return huma.ErrorWithHeaders(apiErr, headers)
 		}
@@ -83,7 +102,7 @@ func ToHumaError(ctx context.Context, logger *slog.Logger, err error) error {
 	if appErr, ok := domain.AsAppError(err); ok {
 		if appErr.Status >= http.StatusInternalServerError {
 			logInternalError(ctx, logger, appErr)
-			return NewAPIError(http.StatusInternalServerError, domain.ErrCodeInternalError, "internal server error")
+			return redactedServerError(appErr.Status)
 		}
 		apiErr := NewAPIError(appErr.Status, appErr.Code, appErr.Message, appErr.Details...)
 		if len(headers) > 0 {
@@ -93,6 +112,13 @@ func ToHumaError(ctx context.Context, logger *slog.Logger, err error) error {
 	}
 	logInternalError(ctx, logger, err)
 	return NewAPIError(http.StatusInternalServerError, domain.ErrCodeInternalError, "internal server error")
+}
+
+func redactedServerError(status int) *APIError {
+	if status == http.StatusServiceUnavailable {
+		return NewAPIError(http.StatusServiceUnavailable, domain.ErrCodeServiceUnavailable, "service temporarily unavailable")
+	}
+	return NewAPIError(status, domain.ErrCodeInternalError, "internal server error")
 }
 
 func WriteError(w http.ResponseWriter, status int, code domain.ErrorCode, message string, details ...string) {
@@ -114,17 +140,20 @@ func buildAPIErrorWithLog(logFn func(error), status int, msg string, errs ...err
 		if appErr, ok := domain.AsAppError(err); ok {
 			if appErr.Status >= http.StatusInternalServerError {
 				logFn(appErr)
-				return NewAPIError(http.StatusInternalServerError, domain.ErrCodeInternalError, "internal server error")
+				return redactedServerError(appErr.Status)
 			}
 			return NewAPIError(appErr.Status, appErr.Code, appErr.Message, appErr.Details...)
 		}
 	}
 
 	if status >= http.StatusInternalServerError {
+		if len(errs) == 0 && msg != "" {
+			logFn(errors.New(msg))
+		}
 		for _, err := range errs {
 			logFn(err)
 		}
-		return NewAPIError(http.StatusInternalServerError, domain.ErrCodeInternalError, "internal server error")
+		return redactedServerError(status)
 	}
 
 	details := extractErrorDetails(errs)
@@ -161,13 +190,15 @@ func logInternalError(ctx context.Context, logger *slog.Logger, err error) {
 
 func statusToErrorCode(status int) domain.ErrorCode {
 	codes := map[int]domain.ErrorCode{
-		http.StatusBadRequest:          domain.ErrCodeBadRequest,
-		http.StatusUnauthorized:        domain.ErrCodeUnauthorized,
-		http.StatusForbidden:           domain.ErrCodeForbidden,
-		http.StatusNotFound:            domain.ErrCodeNotFound,
-		http.StatusMethodNotAllowed:    domain.ErrCodeMethodNotAllowed,
-		http.StatusUnprocessableEntity: domain.ErrCodeValidationError,
-		http.StatusTooManyRequests:     domain.ErrCodeRateLimited,
+		http.StatusBadRequest:            domain.ErrCodeBadRequest,
+		http.StatusUnauthorized:          domain.ErrCodeUnauthorized,
+		http.StatusForbidden:             domain.ErrCodeForbidden,
+		http.StatusNotFound:              domain.ErrCodeNotFound,
+		http.StatusMethodNotAllowed:      domain.ErrCodeMethodNotAllowed,
+		http.StatusRequestEntityTooLarge: domain.ErrCodePayloadTooLarge,
+		http.StatusUnprocessableEntity:   domain.ErrCodeValidationError,
+		http.StatusTooManyRequests:       domain.ErrCodeRateLimited,
+		http.StatusServiceUnavailable:    domain.ErrCodeServiceUnavailable,
 	}
 	if code, ok := codes[status]; ok {
 		return code
