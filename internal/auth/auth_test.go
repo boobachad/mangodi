@@ -1,0 +1,33 @@
+package auth_test
+
+import (
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/boobachad/mangodi/internal/auth"
+	"github.com/boobachad/mangodi/internal/domain"
+)
+
+func TestIssueAndVerifyToken(t *testing.T) {
+	t.Parallel()
+
+	svc, err := auth.NewService("super_secret_key_at_least_32_bytes!!")
+	require.NoError(t, err)
+
+	actorID := uuid.New()
+	token, err := svc.IssueToken(actorID, domain.RoleRider, time.Hour)
+	require.NoError(t, err)
+
+	claims, err := svc.VerifyToken(token)
+	require.NoError(t, err)
+	assert.Equal(t, actorID, claims.ActorID)
+	assert.Equal(t, domain.RoleRider, claims.Role)
+
+	require.NoError(t, auth.RequireRole(claims, domain.RoleRider, domain.RoleAdmin))
+	err = auth.RequireRole(claims, domain.RoleCustomer)
+	require.ErrorIs(t, err, domain.ErrCodeForbidden)
+}
