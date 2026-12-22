@@ -1,18 +1,25 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 )
 
 const (
-	defaultPort   = "8080"
-	minPort       = 1
-	maxPort       = 65535
-	defaultAppEnv = "production"
+	defaultPort               = "8080"
+	minPort                   = 1
+	maxPort                   = 65535
+	minJWTSecretLen           = 32
+	defaultAppEnv             = "production"
+	devDefaultPlaceholderHash = "93b2b464398b17dbd7235fa39eef52dce6fb8f407a48ac5b3b48e2fb652b91d6"
 )
 
 type Config struct {
@@ -43,16 +50,63 @@ func (c Config) validate() error {
 	if err != nil || port < minPort || port > maxPort {
 		return fmt.Errorf("PORT must be an integer between %d and %d", minPort, maxPort)
 	}
-	if c.DatabaseURL == "" {
-		return errors.New("DATABASE_URL is required")
+	if err := validateDSN("DATABASE_URL", c.DatabaseURL, "postgres", "postgresql"); err != nil {
+		return err
 	}
-	if c.RedisURL == "" {
-		return errors.New("REDIS_URL is required")
+	if err := validateDSN("REDIS_URL", c.RedisURL, "redis", "rediss"); err != nil {
+		return err
 	}
+	return c.validateJWTSecret()
+}
+
+// LogValue redacts credentials and DSNs when Config is logged via slog.
+func (c Config) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("app_env", c.AppEnv),
+		slog.String("port", c.Port),
+		slog.String("database_url", redactSecret(c.DatabaseURL)),
+		slog.String("redis_url", redactSecret(c.RedisURL)),
+		slog.String("jwt_secret", redactSecret(c.JWTSecret)),
+	)
+}
+
+func redactSecret(val string) string {
+	if val == "" {
+		return ""
+	}
+	return "[REDACTED]"
+}
+
+func validateDSN(name, raw string, allowedSchemes ...string) error {
+	if raw == "" {
+		return fmt.Errorf("%s is required", name)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return fmt.Errorf("%s must be a valid URL with scheme and host", name)
+	}
+	if slices.Contains(allowedSchemes, strings.ToLower(u.Scheme)) {
+		return nil
+	}
+	return fmt.Errorf("%s must use one of schemes: %s", name, strings.Join(allowedSchemes, ", "))
+}
+
+func (c Config) validateJWTSecret() error {
 	if c.JWTSecret == "" {
 		return errors.New("JWT_SECRET is required")
 	}
+	if len(c.JWTSecret) < minJWTSecretLen {
+		return fmt.Errorf("JWT_SECRET must be at least %d bytes", minJWTSecretLen)
+	}
+	if c.AppEnv != "development" && c.AppEnv != "test" && isDevDefaultPlaceholder(c.JWTSecret) {
+		return errors.New("JWT_SECRET must not use the default development secret outside development/test")
+	}
 	return nil
+}
+
+func isDevDefaultPlaceholder(val string) bool {
+	sum := sha256.Sum256([]byte(val))
+	return hex.EncodeToString(sum[:]) == devDefaultPlaceholderHash
 }
 
 func envOrDefault(key, fallback string) string {
