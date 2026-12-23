@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"strings"
@@ -11,6 +12,11 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/boobachad/mangodi/internal/domain"
+)
+
+const (
+	maxOrderItems  = 100
+	maxItemNameLen = 200
 )
 
 type NormalizedItem struct {
@@ -35,13 +41,17 @@ func parseCreateOrderBody(raw []byte) (parsedOrderRequest, error) {
 	if err := dec.Decode(&payload); err != nil || payload == nil {
 		return parsedOrderRequest{}, domain.NewAppError(http.StatusBadRequest, domain.ErrCodeBadRequest, "invalid JSON request body")
 	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return parsedOrderRequest{}, domain.NewAppError(http.StatusBadRequest, domain.ErrCodeBadRequest, "invalid JSON request body")
+	}
 
-	restID, err := parseRequiredUUID(payload, "restaurant_id")
+	restID, err := parseRequiredUUIDAliases(payload, "restaurant_id", "restaurantId")
 	if err != nil {
 		return parsedOrderRequest{}, err
 	}
 
-	custIDVal, hasCustID, err := parseSingleOptionalUUID(payload, "customer_id")
+	custIDVal, hasCustID, err := parseOptionalUUIDAliases(payload, "customer_id", "customerId")
 	if err != nil {
 		return parsedOrderRequest{}, err
 	}
@@ -60,7 +70,7 @@ func parseCreateOrderBody(raw []byte) (parsedOrderRequest, error) {
 		return parsedOrderRequest{}, err
 	}
 
-	dropoffVal, hasDropoff, err := parseDropoffObjectKey(payload, "dropoff")
+	dropoffVal, hasDropoff, err := parseDropoffField(payload)
 	if err != nil {
 		return parsedOrderRequest{}, err
 	}
@@ -78,15 +88,39 @@ func parseCreateOrderBody(raw []byte) (parsedOrderRequest, error) {
 	}, nil
 }
 
-func parseRequiredUUID(m map[string]any, key string) (uuid.UUID, error) {
-	id, found, err := parseSingleOptionalUUID(m, key)
+func parseRequiredUUIDAliases(m map[string]any, keys ...string) (uuid.UUID, error) {
+	id, found, err := parseOptionalUUIDAliases(m, keys...)
 	if err != nil {
 		return uuid.Nil, err
 	}
 	if !found {
-		return uuid.Nil, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, key+" is required")
+		return uuid.Nil, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, keys[0]+" is required")
 	}
 	return id, nil
+}
+
+func parseOptionalUUIDAliases(m map[string]any, keys ...string) (uuid.UUID, bool, error) {
+	var (
+		resolved uuid.UUID
+		found    bool
+		firstKey string
+	)
+	for _, key := range keys {
+		id, present, err := parseSingleOptionalUUID(m, key)
+		if err != nil {
+			return uuid.Nil, false, err
+		}
+		if !present {
+			continue
+		}
+		if found && id != resolved {
+			return uuid.Nil, false, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "conflicting values for "+firstKey+" and "+key)
+		}
+		resolved = id
+		found = true
+		firstKey = key
+	}
+	return resolved, found, nil
 }
 
 func parseSingleOptionalUUID(m map[string]any, key string) (uuid.UUID, bool, error) {
@@ -117,6 +151,9 @@ func parseItemsField(payload map[string]any) ([]NormalizedItem, int64, bool, err
 	if len(arr) == 0 {
 		return nil, 0, false, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "items must not be empty")
 	}
+	if len(arr) > maxOrderItems {
+		return nil, 0, false, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "items must not exceed 100")
+	}
 
 	items := make([]NormalizedItem, 0, len(arr))
 	var sum int64
@@ -125,7 +162,14 @@ func parseItemsField(payload map[string]any) ([]NormalizedItem, int64, bool, err
 		if err != nil {
 			return nil, 0, false, err
 		}
-		sum += int64(item.Qty) * item.PriceScaled
+		lineTotal, err := mulInt64Exact(int64(item.Qty), item.PriceScaled)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		if sum > math.MaxInt64-lineTotal {
+			return nil, 0, false, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "order total overflow")
+		}
+		sum += lineTotal
 		items = append(items, item)
 	}
 	return items, sum, true, nil
@@ -137,31 +181,25 @@ func parseSingleItem(elem any) (NormalizedItem, error) {
 		return NormalizedItem{}, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "each item must be an object")
 	}
 
-	rawName, _ := obj["name"].(string)
-	name := strings.TrimSpace(rawName)
+	name, err := parseStringAliases(obj, "name", "item_id")
+	if err != nil {
+		return NormalizedItem{}, err
+	}
 	if name == "" {
 		return NormalizedItem{}, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "item name or item_id is required")
 	}
-
-	rawQty, exists := obj["qty"]
-	if !exists || rawQty == nil {
-		return NormalizedItem{}, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "item qty is required")
+	if len(name) > maxItemNameLen {
+		return NormalizedItem{}, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "item name must not exceed 200 bytes")
 	}
-	qty, err := parsePositiveInt(rawQty)
+
+	qty, err := parseQtyAliases(obj, "qty", "quantity")
 	if err != nil {
 		return NormalizedItem{}, err
 	}
 
-	rawPrice, exists := obj["price"]
-	if !exists || rawPrice == nil {
-		return NormalizedItem{}, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "item price is required")
-	}
-	priceScaled, err := domain.ParseScaledAmount(rawPrice)
+	priceScaled, err := parsePriceAliases(obj, "price", "unit_price")
 	if err != nil {
 		return NormalizedItem{}, err
-	}
-	if priceScaled < 0 {
-		return NormalizedItem{}, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "item price must be non-negative")
 	}
 
 	return NormalizedItem{
@@ -210,9 +248,49 @@ func resolveFallbackTotal(rawTotal any, hasTotal bool) (int64, error) {
 	return totalScaled, nil
 }
 
+func parseDropoffField(payload map[string]any) (domain.Coords, bool, error) {
+	var (
+		resolved domain.Coords
+		found    bool
+	)
+
+	for _, key := range []string{"dropoff", "delivery_location", "deliveryLocation", "delivery_address"} {
+		c, ok, err := parseDropoffObjectKey(payload, key)
+		if err != nil {
+			return domain.Coords{}, false, err
+		}
+		if !ok {
+			continue
+		}
+		if err := checkDropoffConflict(resolved, found, c); err != nil {
+			return domain.Coords{}, false, err
+		}
+		resolved, found = c, true
+	}
+
+	for _, pair := range [][2]string{{"dropoff_lat", "dropoff_lng"}, {"delivery_lat", "delivery_lng"}} {
+		c, ok, err := parseDropoffFlatPair(payload, pair[0], pair[1])
+		if err != nil {
+			return domain.Coords{}, false, err
+		}
+		if !ok {
+			continue
+		}
+		if err := checkDropoffConflict(resolved, found, c); err != nil {
+			return domain.Coords{}, false, err
+		}
+		resolved, found = c, true
+	}
+
+	return resolved, found, nil
+}
+
 func parseDropoffObjectKey(payload map[string]any, key string) (domain.Coords, bool, error) {
 	raw, exists := payload[key]
 	if !exists || raw == nil {
+		return domain.Coords{}, false, nil
+	}
+	if _, isStr := raw.(string); isStr && key == "delivery_address" {
 		return domain.Coords{}, false, nil
 	}
 	obj, ok := raw.(map[string]any)
@@ -224,6 +302,29 @@ func parseDropoffObjectKey(payload map[string]any, key string) (domain.Coords, b
 		return domain.Coords{}, false, err
 	}
 	return c, true, nil
+}
+
+func parseDropoffFlatPair(payload map[string]any, latKey, lngKey string) (domain.Coords, bool, error) {
+	latRaw, hasLat := payload[latKey]
+	lngRaw, hasLng := payload[lngKey]
+	if !hasLat && !hasLng {
+		return domain.Coords{}, false, nil
+	}
+	if !hasLat || !hasLng {
+		return domain.Coords{}, false, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "both "+latKey+" and "+lngKey+" are required")
+	}
+	c, err := parseCoordsPair(latRaw, lngRaw)
+	if err != nil {
+		return domain.Coords{}, false, err
+	}
+	return c, true, nil
+}
+
+func checkDropoffConflict(existing domain.Coords, hasExisting bool, candidate domain.Coords) error {
+	if hasExisting && existing != candidate {
+		return domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "conflicting dropoff location fields")
+	}
+	return nil
 }
 
 func parseCoordsObject(obj map[string]any) (domain.Coords, error) {
@@ -279,4 +380,102 @@ func parsePositiveInt(raw any) (int, error) {
 	default:
 		return 0, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "item qty must be a positive integer")
 	}
+}
+
+func parseStringAliases(m map[string]any, keys ...string) (string, error) {
+	var (
+		resolved string
+		found    bool
+		firstKey string
+	)
+	for _, k := range keys {
+		v, exists := m[k]
+		if !exists || v == nil {
+			continue
+		}
+		s, ok := v.(string)
+		if !ok {
+			return "", domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, k+" must be a string")
+		}
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			continue
+		}
+		if found && trimmed != resolved {
+			return "", domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "conflicting values for "+firstKey+" and "+k)
+		}
+		resolved = trimmed
+		found = true
+		firstKey = k
+	}
+	return resolved, nil
+}
+
+func parseQtyAliases(m map[string]any, keys ...string) (int, error) {
+	var (
+		resolved int
+		found    bool
+		firstKey string
+	)
+	for _, k := range keys {
+		v, exists := m[k]
+		if !exists || v == nil {
+			continue
+		}
+		qty, err := parsePositiveInt(v)
+		if err != nil {
+			return 0, err
+		}
+		if found && qty != resolved {
+			return 0, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "conflicting values for "+firstKey+" and "+k)
+		}
+		resolved = qty
+		found = true
+		firstKey = k
+	}
+	if !found {
+		return 0, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "item qty is required")
+	}
+	return resolved, nil
+}
+
+func parsePriceAliases(m map[string]any, keys ...string) (int64, error) {
+	var (
+		resolved int64
+		found    bool
+		firstKey string
+	)
+	for _, k := range keys {
+		v, exists := m[k]
+		if !exists || v == nil {
+			continue
+		}
+		price, err := domain.ParseScaledAmount(v)
+		if err != nil {
+			return 0, err
+		}
+		if price < 0 {
+			return 0, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "item price must be non-negative")
+		}
+		if found && price != resolved {
+			return 0, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "conflicting values for "+firstKey+" and "+k)
+		}
+		resolved = price
+		found = true
+		firstKey = k
+	}
+	if !found {
+		return 0, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "item price is required")
+	}
+	return resolved, nil
+}
+
+func mulInt64Exact(a, b int64) (int64, error) {
+	if a == 0 || b == 0 {
+		return 0, nil
+	}
+	if a > math.MaxInt64/b {
+		return 0, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "item line total overflow")
+	}
+	return a * b, nil
 }
