@@ -3,11 +3,14 @@ package ratelimit_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"runtime/pprof"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
@@ -62,6 +66,60 @@ func assertNoGoroutineLeaks(t *testing.T) {
 	if prof := pprof.Lookup("goroutineleak"); prof != nil {
 		require.Equal(t, 0, prof.Count(), "expected zero leaked goroutines in runtime goroutineleak profile")
 	}
+}
+
+func TestRateLimiter_SameMillisecondBurstAndPositiveTTL(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	t.Cleanup(func() { assertNoGoroutineLeaks(t) })
+
+	env := setupTestEnv(t)
+
+	logger := telemetry.NewLogger(io.Discard)
+	limiter := ratelimit.NewLimiter(env.redis, ratelimit.Config{APIRPM: 5}, logger)
+
+	actorID := uuid.New()
+	const workers = 20
+	start := make(chan struct{})
+	errCh := make(chan error, workers)
+	var allowed atomic.Int64
+	var rejected atomic.Int64
+	var badRetry atomic.Int64
+	var wg sync.WaitGroup
+
+	for range workers {
+		wg.Go(func() {
+			<-start
+			res, err := limiter.Allow(t.Context(), actorID.String(), ratelimit.GroupAPI, 5)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if res.Allowed {
+				allowed.Add(1)
+				return
+			}
+			rejected.Add(1)
+			if res.RetryAfterSeconds < 1 {
+				badRetry.Add(1)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		require.NoError(t, err)
+	}
+	require.Equal(t, int64(5), allowed.Load(), "same-ms burst must allow exactly limit requests")
+	require.Equal(t, int64(15), rejected.Load(), "remaining requests in burst must be rejected")
+	require.Equal(t, int64(0), badRetry.Load(), "rejected requests must include RetryAfterSeconds >= 1")
+
+	// Verify ZADD ran BEFORE EXPIRE so TTL > 0 (never -1).
+	key := ratelimit.Key(actorID.String(), ratelimit.GroupAPI)
+	ttl, err := env.redis.TTL(t.Context(), key).Result()
+	require.NoError(t, err)
+	require.Greater(t, ttl, time.Duration(0), "rate-limit ZSET key must have positive TTL (never -1)")
 }
 
 func TestRateLimiter_HumaMiddleware_PerActorIsolationHeadersAndExemptions(t *testing.T) {
@@ -139,4 +197,92 @@ func TestRateLimiter_HumaMiddleware_PerActorIsolationHeadersAndExemptions(t *tes
 	for range 5 {
 		require.Equal(t, http.StatusOK, doReq(http.MethodGet, "/healthz", tokenA).Code)
 	}
+}
+
+func TestRateLimiter_FailOpenOnRedisError(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	t.Cleanup(func() { assertNoGoroutineLeaks(t) })
+
+	badRedis := redis.NewClient(&redis.Options{
+		Addr:        "127.0.0.1:1",
+		DialTimeout: 50 * time.Millisecond,
+		ReadTimeout: 50 * time.Millisecond,
+		MaxRetries:  0,
+	})
+	defer func() { _ = badRedis.Close() }()
+
+	logger := telemetry.NewLogger(io.Discard)
+	authSvc, err := auth.NewService("ratelimit-failopen-secret-0123456789")
+	require.NoError(t, err)
+
+	srv := httpapi.NewServer(httpapi.Deps{
+		Logger: logger,
+		Auth:   authSvc,
+	})
+	limiter := ratelimit.NewLimiter(badRedis, ratelimit.Config{APIRPM: 1}, logger)
+	srv.API.UseMiddleware(limiter.HumaMiddleware(srv.API, authSvc))
+
+	type okOut struct {
+		Body struct {
+			OK bool `json:"ok"`
+		}
+	}
+	huma.Register(srv.API, huma.Operation{
+		OperationID: "failopen-test",
+		Method:      http.MethodGet,
+		Path:        "/api/ping",
+	}, func(_ context.Context, _ *struct{}) (*okOut, error) {
+		out := &okOut{}
+		out.Body.OK = true
+		return out, nil
+	})
+
+	token, err := authSvc.IssueToken(uuid.New(), domain.RoleCustomer, time.Hour)
+	require.NoError(t, err)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/ping", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	srv.Router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, "limiter must fail open when Redis is unreachable")
+}
+
+func TestRateLimiter_SlidingWindowRecoversWithoutSleep(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	env := setupTestEnv(t)
+
+	limiter := ratelimit.NewLimiter(env.redis, ratelimit.Config{APIRPM: 2}, telemetry.NewLogger(io.Discard))
+	actorID := uuid.New().String()
+
+	res1, err := limiter.Allow(t.Context(), actorID, ratelimit.GroupAPI, 2)
+	require.NoError(t, err)
+	assert.True(t, res1.Allowed)
+	assert.Equal(t, 1, res1.Remaining)
+
+	res2, err := limiter.Allow(t.Context(), actorID, ratelimit.GroupAPI, 2)
+	require.NoError(t, err)
+	assert.True(t, res2.Allowed)
+	assert.Equal(t, 0, res2.Remaining)
+
+	res3, err := limiter.Allow(t.Context(), actorID, ratelimit.GroupAPI, 2)
+	require.NoError(t, err)
+	assert.False(t, res3.Allowed)
+	assert.GreaterOrEqual(t, res3.RetryAfterSeconds, 1)
+
+	// Backdate ZSET scores past the 60s window using Redis server time to avoid sleeping.
+	key := fmt.Sprintf("rl:%s:%s", actorID, ratelimit.GroupAPI)
+	srvNow, err := env.redis.Time(t.Context()).Result()
+	require.NoError(t, err)
+	members, err := env.redis.ZRange(t.Context(), key, 0, -1).Result()
+	require.NoError(t, err)
+	require.Len(t, members, 2)
+	expiredScore := float64(srvNow.UnixMilli() - 61_000)
+	for _, m := range members {
+		require.NoError(t, env.redis.ZAdd(t.Context(), key, redis.Z{Score: expiredScore, Member: m}).Err())
+	}
+
+	res4, err := limiter.Allow(t.Context(), actorID, ratelimit.GroupAPI, 2)
+	require.NoError(t, err)
+	assert.True(t, res4.Allowed)
+	assert.Equal(t, 1, res4.Remaining)
 }
