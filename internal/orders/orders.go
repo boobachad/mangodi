@@ -76,6 +76,9 @@ func (h *Handler) Register(api huma.API) {
 		Tags:          []string{"Orders"},
 		MaxBodyBytes:  maxOrderBodyBytes,
 	}, h.handleCreateOrder)
+	if pathItem := api.OpenAPI().Paths["/api/orders"]; pathItem != nil && pathItem.Post != nil {
+		pathItem.Post.RequestBody = createOrderRequestBody()
+	}
 
 	huma.Register(api, huma.Operation{
 		OperationID: "get-order",
@@ -116,8 +119,10 @@ func (h *Handler) handleCreateOrder(ctx context.Context, input *CreateOrderInput
 	}
 
 	customerID := claims.ActorID
+	verifyCustomerRole := false
 	if claims.Role == domain.RoleAdmin && req.CustomerID != nil {
 		customerID = *req.CustomerID
+		verifyCustomerRole = true
 	}
 
 	reqHash, err := computeRequestHash(customerID, req)
@@ -125,7 +130,7 @@ func (h *Handler) handleCreateOrder(ctx context.Context, input *CreateOrderInput
 		return nil, httpapi.ToHumaError(ctx, h.deps.Logger, err)
 	}
 
-	statusCode, summary, err := h.createOrderIdempotentTx(ctx, claims.ActorID, customerID, strings.TrimSpace(input.IdempotencyKey), reqHash, req)
+	statusCode, summary, err := h.createOrderIdempotentTx(ctx, claims.ActorID, customerID, verifyCustomerRole, strings.TrimSpace(input.IdempotencyKey), reqHash, req)
 	if err != nil {
 		return nil, httpapi.ToHumaError(ctx, h.deps.Logger, err)
 	}
@@ -138,6 +143,7 @@ func (h *Handler) handleCreateOrder(ctx context.Context, input *CreateOrderInput
 func (h *Handler) createOrderIdempotentTx(
 	ctx context.Context,
 	actorID, customerID uuid.UUID,
+	verifyCustomerRole bool,
 	idemKey, reqHash string,
 	req parsedOrderRequest,
 ) (int, OrderSummary, error) {
@@ -169,7 +175,7 @@ func (h *Handler) createOrderIdempotentTx(
 			return nil
 		}
 
-		createdSummary, insertErr := insertNewOrder(retryCtx, tx, actorID, customerID, idemKey, reqHash, req)
+		createdSummary, insertErr := insertNewOrder(retryCtx, tx, actorID, customerID, verifyCustomerRole, idemKey, reqHash, req)
 		if insertErr != nil {
 			return insertErr
 		}
@@ -220,9 +226,16 @@ func insertNewOrder(
 	ctx context.Context,
 	tx pgx.Tx,
 	actorID, customerID uuid.UUID,
+	verifyCustomerRole bool,
 	idemKey, reqHash string,
 	req parsedOrderRequest,
 ) (OrderSummary, error) {
+	if verifyCustomerRole {
+		if err := ensureCustomerRole(ctx, tx, customerID); err != nil {
+			return OrderSummary{}, err
+		}
+	}
+
 	var restCoords domain.Coords
 	err := tx.QueryRow(ctx, `SELECT lat, lng FROM restaurants WHERE id = $1`, req.RestaurantID).Scan(&restCoords.Lat, &restCoords.Lng)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -383,7 +396,10 @@ func (h *Handler) loadOrderWithRestaurant(ctx context.Context, orderID uuid.UUID
 }
 
 func (h *Handler) buildOrderDetail(ctx context.Context, row orderWithRestaurant) OrderDetail {
-	riderLoc := h.fetchRiderLocation(ctx, row.Status, row.RiderID)
+	return h.buildOrderDetailWithLoc(row, h.fetchRiderLocation(ctx, row.Status, row.RiderID))
+}
+
+func (h *Handler) buildOrderDetailWithLoc(row orderWithRestaurant, riderLoc *domain.Coords) OrderDetail {
 	eta := domain.CalculateETA(domain.ETAInput{
 		Status:               row.Status,
 		HasRider:             row.RiderID != nil,
@@ -438,5 +454,43 @@ func canViewOrder(claims auth.Claims, customerID, restaurantID uuid.UUID, riderI
 		return riderID != nil && claims.ActorID == *riderID
 	default:
 		return false
+	}
+}
+
+func ensureCustomerRole(ctx context.Context, tx pgx.Tx, customerID uuid.UUID) error {
+	var role string
+	err := tx.QueryRow(ctx, `SELECT role FROM users WHERE id = $1`, customerID).Scan(&role)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && role != string(domain.RoleCustomer)) {
+		return domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "customer_id must belong to a customer")
+	}
+	if err != nil {
+		return fmt.Errorf("query customer role: %w", err)
+	}
+	return nil
+}
+
+func createOrderRequestBody() *huma.RequestBody {
+	return &huma.RequestBody{
+		Required: true,
+		Content: map[string]*huma.MediaType{
+			"application/json": {
+				Schema: &huma.Schema{
+					Type: huma.TypeObject,
+					Properties: map[string]*huma.Schema{
+						"restaurant_id": {Type: huma.TypeString, Format: "uuid"},
+						"items":         {Type: huma.TypeArray, Items: &huma.Schema{Type: huma.TypeObject}},
+						"total":         {Type: huma.TypeNumber},
+						"dropoff": {
+							Type: huma.TypeObject,
+							Properties: map[string]*huma.Schema{
+								"lat": {Type: huma.TypeNumber},
+								"lng": {Type: huma.TypeNumber},
+							},
+						},
+					},
+					Required: []string{"restaurant_id"},
+				},
+			},
+		},
 	}
 }
