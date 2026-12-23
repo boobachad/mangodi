@@ -30,14 +30,7 @@ const (
 	maxWebhookBodyBytes             = 64 * 1024
 	maxWebhookEventIDLen            = 255
 	maxWebhookEventTypeLen          = 64
-	postCommitPublishTimeout        = 2 * time.Second
 )
-
-type duplicatePaymentEventError struct{}
-
-func (duplicatePaymentEventError) Error() string {
-	return "duplicate payment event"
-}
 
 type Deps struct {
 	Pool          *pgxpool.Pool
@@ -79,10 +72,36 @@ type webhookEvent struct {
 	Amount  int64
 }
 
+type pendingTrackEvent struct {
+	orderID    uuid.UUID
+	seq        int
+	status     domain.OrderStatus
+	eventType  string
+	riderID    *uuid.UUID
+	restCoords domain.Coords
+	dropoff    domain.Coords
+	avgPrep    int
+	createdAt  time.Time
+}
+
+func newPendingTrackEvent(orderID uuid.UUID, seq int, eventType string, ord lockedOrderPayment) pendingTrackEvent {
+	return pendingTrackEvent{
+		orderID:    orderID,
+		seq:        seq,
+		status:     ord.orderStatus,
+		eventType:  eventType,
+		riderID:    ord.riderID,
+		restCoords: ord.restCoords,
+		dropoff:    ord.dropoff,
+		avgPrep:    ord.avgPrep,
+		createdAt:  ord.createdAt,
+	}
+}
+
 type webhookTxResult struct {
 	duplicate bool
 	hasEvent  bool
-	event     domain.TrackEvent
+	pending   pendingTrackEvent
 }
 
 func (h *Handler) Register(api huma.API) {
@@ -121,7 +140,8 @@ func (h *Handler) handleWebhook(ctx context.Context, input *WebhookInput) (*Webh
 	if res.hasEvent && h.deps.Publisher != nil {
 		pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitPublishTimeout)
 		defer cancel()
-		if pubErr := h.deps.Publisher.PublishTrackEvent(pubCtx, res.event); pubErr != nil && h.deps.Logger != nil {
+		trackEv := h.buildTrackEvent(pubCtx, res.pending)
+		if pubErr := h.deps.Publisher.PublishTrackEvent(pubCtx, trackEv); pubErr != nil && h.deps.Logger != nil {
 			h.deps.Logger.WarnContext(pubCtx, "publish payment state event failed",
 				slog.String("order_id", ev.OrderID.String()),
 				slog.String("error", pubErr.Error()),
@@ -184,10 +204,36 @@ func parseWebhookPayload(raw []byte) (webhookEvent, error) {
 	}, nil
 }
 
+const postCommitPublishTimeout = 2 * time.Second
+
+type duplicatePaymentEventError struct{}
+
+func (duplicatePaymentEventError) Error() string {
+	return "duplicate payment event"
+}
+
 func (h *Handler) processWebhookTx(ctx context.Context, ev webhookEvent) (webhookTxResult, error) {
 	var res webhookTxResult
 	err := db.WithTxRetry(ctx, h.deps.Pool, func(txCtx context.Context, tx pgx.Tx) error {
 		res = webhookTxResult{}
+
+		// Fast-path exact event_id replay returns 200 duplicate:true without mutating state.
+		var existingID string
+		if scanErr := tx.QueryRow(txCtx, `SELECT event_id FROM payment_events WHERE event_id = $1`, ev.ID).Scan(&existingID); scanErr == nil {
+			return duplicatePaymentEventError{}
+		} else if !errors.Is(scanErr, pgx.ErrNoRows) {
+			return fmt.Errorf("check existing payment event: %w", scanErr)
+		}
+
+		// Lock order and validate existence/amount before inserting payment_events
+		// so a wrong-amount replay never hits uq_payment_events_one_applied_per_order.
+		ord, lockErr := lockOrderForPayment(txCtx, tx, ev.OrderID)
+		if lockErr != nil {
+			return lockErr
+		}
+		if ev.Amount != ord.totalScaled {
+			return domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "webhook amount does not match order total")
+		}
 
 		var insertedID string
 		insertErr := tx.QueryRow(txCtx, `
@@ -204,19 +250,11 @@ func (h *Handler) processWebhookTx(ctx context.Context, ev webhookEvent) (webhoo
 			return clsErr
 		}
 
-		ord, lockErr := lockOrderForPayment(txCtx, tx, ev.OrderID)
-		if lockErr != nil {
-			return lockErr
-		}
-		if ev.Amount != ord.totalScaled {
-			return domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "webhook amount does not match order total")
-		}
-
 		trackEv, hasEvent, dispErr := h.dispatchPaymentEvent(txCtx, tx, ev, ord)
 		if dispErr != nil {
 			return dispErr
 		}
-		res = webhookTxResult{duplicate: false, hasEvent: hasEvent, event: trackEv}
+		res = webhookTxResult{duplicate: false, hasEvent: hasEvent, pending: trackEv}
 		return nil
 	})
 	if errors.Is(err, duplicatePaymentEventError{}) {
@@ -267,75 +305,101 @@ func lockOrderForPayment(ctx context.Context, tx pgx.Tx, orderID uuid.UUID) (loc
 	return ord, nil
 }
 
-func (h *Handler) dispatchPaymentEvent(ctx context.Context, tx pgx.Tx, ev webhookEvent, ord lockedOrderPayment) (domain.TrackEvent, bool, error) {
-	if ord.orderStatus == domain.OrderStatusDelivered || ord.orderStatus == domain.OrderStatusCancelled {
-		return domain.TrackEvent{}, false, nil
+func (h *Handler) markPaymentRefundRequired(ctx context.Context, tx pgx.Tx, ev webhookEvent, ord lockedOrderPayment) (pendingTrackEvent, error) {
+	var newSeq int
+	if err := tx.QueryRow(ctx, `
+		UPDATE orders
+		SET payment_status = 'REFUND_REQUIRED', paid_at = COALESCE(paid_at, clock_timestamp()), updated_at = clock_timestamp(), event_seq = event_seq + 1
+		WHERE id = $1 AND status = $2
+		RETURNING event_seq
+	`, ev.OrderID, string(ord.orderStatus)).Scan(&newSeq); err != nil {
+		return pendingTrackEvent{}, fmt.Errorf("mark order refund required: %w", err)
 	}
-	switch ev.Type {
-	case "payment.succeeded":
-		if ord.payStatus == domain.PaymentStatusPaid {
-			return domain.TrackEvent{}, false, nil
+	if err := insertPaymentOrderEvent(ctx, tx, ev.OrderID, newSeq, "PAYMENT_RECEIVED_AFTER_CANCEL", ev.ID); err != nil {
+		return pendingTrackEvent{}, err
+	}
+	return newPendingTrackEvent(ev.OrderID, newSeq, "PAYMENT_RECEIVED_AFTER_CANCEL", ord), nil
+}
+
+func (h *Handler) markPaymentSucceeded(ctx context.Context, tx pgx.Tx, ev webhookEvent, ord lockedOrderPayment) (pendingTrackEvent, error) {
+	var newSeq int
+	if err := tx.QueryRow(ctx, `
+		UPDATE orders
+		SET payment_status = 'PAID', paid_at = clock_timestamp(), updated_at = clock_timestamp(), event_seq = event_seq + 1
+		WHERE id = $1 AND status = $2
+		RETURNING event_seq
+	`, ev.OrderID, string(ord.orderStatus)).Scan(&newSeq); err != nil {
+		return pendingTrackEvent{}, fmt.Errorf("mark order paid: %w", err)
+	}
+	if err := insertPaymentOrderEvent(ctx, tx, ev.OrderID, newSeq, "PAYMENT_SUCCEEDED", ev.ID); err != nil {
+		return pendingTrackEvent{}, err
+	}
+	return newPendingTrackEvent(ev.OrderID, newSeq, "PAYMENT_SUCCEEDED", ord), nil
+}
+
+func (h *Handler) markPaymentFailed(ctx context.Context, tx pgx.Tx, ev webhookEvent, ord lockedOrderPayment) (pendingTrackEvent, error) {
+	var newSeq int
+	if err := tx.QueryRow(ctx, `
+		UPDATE orders
+		SET payment_status = 'FAILED', updated_at = clock_timestamp(), event_seq = event_seq + 1
+		WHERE id = $1 AND status = $2
+		RETURNING event_seq
+	`, ev.OrderID, string(ord.orderStatus)).Scan(&newSeq); err != nil {
+		return pendingTrackEvent{}, fmt.Errorf("mark order payment failed: %w", err)
+	}
+	if err := insertPaymentOrderEvent(ctx, tx, ev.OrderID, newSeq, "PAYMENT_FAILED", ev.ID); err != nil {
+		return pendingTrackEvent{}, err
+	}
+	return newPendingTrackEvent(ev.OrderID, newSeq, "PAYMENT_FAILED", ord), nil
+}
+
+func insertPaymentOrderEvent(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, seq int, eventType, eventID string) error {
+	metaJSON, err := marshalEventIDMetadata(eventID)
+	if err != nil {
+		return fmt.Errorf("marshal %s metadata: %w", eventType, err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO order_events (order_id, order_seq, event_type, metadata)
+		VALUES ($1, $2, $3, $4)
+	`, orderID, seq, eventType, metaJSON); err != nil {
+		return fmt.Errorf("insert %s event: %w", eventType, err)
+	}
+	return nil
+}
+
+func (h *Handler) buildTrackEvent(ctx context.Context, p pendingTrackEvent) domain.TrackEvent {
+	var riderLoc *domain.Coords
+	if p.riderID != nil && h.deps.RiderLocator != nil && p.status != domain.OrderStatusCancelled && p.status != domain.OrderStatusDelivered {
+		if loc, err := h.deps.RiderLocator.GetRiderLocation(ctx, *p.riderID); err == nil {
+			riderLoc = loc
 		}
-		var newSeq int
-		if err := tx.QueryRow(ctx, `
-			UPDATE orders
-			SET payment_status = 'PAID', paid_at = clock_timestamp(), updated_at = clock_timestamp(), event_seq = event_seq + 1
-			WHERE id = $1 AND status = $2
-			RETURNING event_seq
-		`, ev.OrderID, string(ord.orderStatus)).Scan(&newSeq); err != nil {
-			return domain.TrackEvent{}, false, fmt.Errorf("mark order paid: %w", err)
-		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO order_events (order_id, order_seq, event_type, metadata)
-			VALUES ($1, $2, 'PAYMENT_SUCCEEDED', jsonb_build_object('event_id', $3::text))
-		`, ev.OrderID, newSeq, ev.ID); err != nil {
-			return domain.TrackEvent{}, false, fmt.Errorf("insert payment succeeded event: %w", err)
-		}
-		return h.makeTrackEvent(ev.OrderID, newSeq, "PAYMENT_SUCCEEDED", ord), true, nil
-	case "payment.failed":
-		if ord.payStatus != domain.PaymentStatusPending {
-			return domain.TrackEvent{}, false, nil
-		}
-		var newSeq int
-		if err := tx.QueryRow(ctx, `
-			UPDATE orders
-			SET payment_status = 'FAILED', updated_at = clock_timestamp(), event_seq = event_seq + 1
-			WHERE id = $1 AND status = $2
-			RETURNING event_seq
-		`, ev.OrderID, string(ord.orderStatus)).Scan(&newSeq); err != nil {
-			return domain.TrackEvent{}, false, fmt.Errorf("mark order payment failed: %w", err)
-		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO order_events (order_id, order_seq, event_type, metadata)
-			VALUES ($1, $2, 'PAYMENT_FAILED', jsonb_build_object('event_id', $3::text))
-		`, ev.OrderID, newSeq, ev.ID); err != nil {
-			return domain.TrackEvent{}, false, fmt.Errorf("insert payment failed event: %w", err)
-		}
-		return h.makeTrackEvent(ev.OrderID, newSeq, "PAYMENT_FAILED", ord), true, nil
-	default:
-		return domain.TrackEvent{}, false, nil
+	}
+	now := h.deps.Now().UTC()
+	remaining := max(p.avgPrep-int(now.Sub(p.createdAt).Seconds()), 0)
+	eta := domain.CalculateETA(domain.ETAInput{
+		Status:               p.status,
+		HasRider:             p.riderID != nil,
+		RemainingPrepSeconds: remaining,
+		Restaurant:           p.restCoords,
+		Dropoff:              p.dropoff,
+		Rider:                riderLoc,
+	})
+	return domain.TrackEvent{
+		Kind:          domain.TrackEventKindStateEvent,
+		OrderSeq:      p.seq,
+		OrderID:       p.orderID,
+		Status:        p.status,
+		RiderLocation: riderLoc,
+		ETASeconds:    eta,
+		EventType:     p.eventType,
+		OccurredAt:    now,
 	}
 }
 
-func (h *Handler) makeTrackEvent(orderID uuid.UUID, seq int, eventType string, ord lockedOrderPayment) domain.TrackEvent {
-	now := h.deps.Now().UTC()
-	remaining := max(ord.avgPrep-int(now.Sub(ord.createdAt).Seconds()), 0)
-	eta := domain.CalculateETA(domain.ETAInput{
-		Status:               ord.orderStatus,
-		HasRider:             ord.riderID != nil,
-		RemainingPrepSeconds: remaining,
-		Restaurant:           ord.restCoords,
-		Dropoff:              ord.dropoff,
-	})
-	return domain.TrackEvent{
-		Kind:       domain.TrackEventKindStateEvent,
-		OrderSeq:   seq,
-		OrderID:    orderID,
-		Status:     ord.orderStatus,
-		ETASeconds: eta,
-		EventType:  eventType,
-		OccurredAt: now,
-	}
+func marshalEventIDMetadata(eventID string) ([]byte, error) {
+	return json.Marshal(struct {
+		EventID string `json:"event_id"`
+	}{EventID: eventID})
 }
 
 func classifyPaymentInsertError(err error) (webhookTxResult, error) {
@@ -353,6 +417,39 @@ func classifyPaymentInsertError(err error) (webhookTxResult, error) {
 		return webhookTxResult{duplicate: true}, nil
 	}
 	return webhookTxResult{}, fmt.Errorf("insert payment event: %w", err)
+}
+
+func (h *Handler) dispatchPaymentEvent(ctx context.Context, tx pgx.Tx, ev webhookEvent, ord lockedOrderPayment) (pendingTrackEvent, bool, error) {
+	if ord.orderStatus == domain.OrderStatusDelivered {
+		return pendingTrackEvent{}, false, nil
+	}
+	if ord.orderStatus == domain.OrderStatusCancelled {
+		return h.handleCancelledOrderPayment(ctx, tx, ev, ord)
+	}
+	switch ev.Type {
+	case "payment.succeeded":
+		if ord.payStatus == domain.PaymentStatusPaid {
+			return pendingTrackEvent{}, false, nil
+		}
+		tev, err := h.markPaymentSucceeded(ctx, tx, ev, ord)
+		return tev, err == nil, err
+	case "payment.failed":
+		if ord.payStatus != domain.PaymentStatusPending {
+			return pendingTrackEvent{}, false, nil
+		}
+		tev, err := h.markPaymentFailed(ctx, tx, ev, ord)
+		return tev, err == nil, err
+	default:
+		return pendingTrackEvent{}, false, nil
+	}
+}
+
+func (h *Handler) handleCancelledOrderPayment(ctx context.Context, tx pgx.Tx, ev webhookEvent, ord lockedOrderPayment) (pendingTrackEvent, bool, error) {
+	if ev.Type != "payment.succeeded" || ord.payStatus == domain.PaymentStatusRefundRequired {
+		return pendingTrackEvent{}, false, nil
+	}
+	tev, err := h.markPaymentRefundRequired(ctx, tx, ev, ord)
+	return tev, err == nil, err
 }
 
 func webhookRequestBody() *huma.RequestBody {
