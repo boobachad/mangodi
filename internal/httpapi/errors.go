@@ -195,6 +195,7 @@ func statusToErrorCode(status int) domain.ErrorCode {
 		http.StatusForbidden:             domain.ErrCodeForbidden,
 		http.StatusNotFound:              domain.ErrCodeNotFound,
 		http.StatusMethodNotAllowed:      domain.ErrCodeMethodNotAllowed,
+		http.StatusConflict:              domain.ErrCodeConflict,
 		http.StatusRequestEntityTooLarge: domain.ErrCodePayloadTooLarge,
 		http.StatusUnprocessableEntity:   domain.ErrCodeValidationError,
 		http.StatusTooManyRequests:       domain.ErrCodeRateLimited,
