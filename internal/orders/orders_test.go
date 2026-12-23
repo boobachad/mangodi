@@ -23,6 +23,7 @@ import (
 	"github.com/boobachad/mangodi/internal/db"
 	"github.com/boobachad/mangodi/internal/domain"
 	"github.com/boobachad/mangodi/internal/httpapi"
+	"github.com/boobachad/mangodi/internal/jobs"
 	"github.com/boobachad/mangodi/internal/orders"
 	"github.com/boobachad/mangodi/internal/telemetry"
 	"github.com/boobachad/mangodi/internal/testutil"
@@ -38,6 +39,14 @@ func (s *spyPublisher) PublishTrackEvent(_ context.Context, ev domain.TrackEvent
 	defer s.mu.Unlock()
 	s.events = append(s.events, ev)
 	return nil
+}
+
+func (s *spyPublisher) snapshot() []domain.TrackEvent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := make([]domain.TrackEvent, len(s.events))
+	copy(cp, s.events)
+	return cp
 }
 
 type testEnv struct {
@@ -225,4 +234,179 @@ func assertOrderErrCode(t *testing.T, body []byte, wantCode domain.ErrorCode) {
 	}
 	require.NoError(t, json.Unmarshal(body, &env), "response body must be JSON error envelope: %s", string(body))
 	assert.Equal(t, string(wantCode), env.Error.Code)
+}
+
+func TestCreateOrder20WayIdempotencyRace(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	env := setupOrdersTestEnv(t)
+
+	body := `{"restaurant_id":"` + env.restaurantID.String() + `","items":[{"name":"biryani","qty":1,"price":320}],"dropoff":{"lat":12.98,"lng":77.60}}`
+	const workers = 20
+	start := make(chan struct{})
+	codes := make([]int, workers)
+	ids := make([]string, workers)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := range workers {
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			rec := env.doJSON(t, http.MethodPost, "/api/orders", env.customerTok, "race-idem-key-1", body)
+			codes[idx] = rec.Code
+			var out struct {
+				ID string `json:"id"`
+			}
+			_ = json.Unmarshal(rec.Body.Bytes(), &out)
+			ids[idx] = out.ID
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	require.NotEmpty(t, ids[0])
+	for i := range workers {
+		assert.Equal(t, http.StatusCreated, codes[i])
+		assert.Equal(t, ids[0], ids[i])
+	}
+
+	var orderCount int
+	require.NoError(t, env.pools.API.QueryRow(t.Context(), `SELECT COUNT(*) FROM orders WHERE customer_id = $1`, env.customerID).Scan(&orderCount))
+	assert.Equal(t, 1, orderCount)
+
+	diffBody := `{"restaurant_id":"` + env.restaurantID.String() + `","items":[{"name":"biryani","qty":2,"price":320}],"dropoff":{"lat":12.98,"lng":77.60}}`
+	recDiff := env.doJSON(t, http.MethodPost, "/api/orders", env.customerTok, "race-idem-key-1", diffBody)
+	assert.Equal(t, http.StatusUnprocessableEntity, recDiff.Code)
+	assertOrderErrCode(t, recDiff.Body.Bytes(), domain.ErrCodeIdempotencyMismatch)
+
+	assert.Zero(t, pprof.Lookup("goroutineleak").Count())
+}
+
+func TestOrderLifecycleGuardsAndUnassignedCancelOfferCleanup(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	env := setupOrdersTestEnv(t)
+
+	rec := env.doJSON(t, http.MethodPost, "/api/orders", env.customerTok, "idem-lc-1",
+		`{"restaurant_id":"`+env.restaurantID.String()+`","items":[{"name":"thali","qty":1,"price":200}],"dropoff":{"lat":12.98,"lng":77.60}}`)
+	require.Equal(t, http.StatusCreated, rec.Code)
+	var created struct {
+		ID uuid.UUID `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+
+	recUnpaid := env.doJSON(t, http.MethodPost, "/api/orders/"+created.ID.String()+"/status", env.restTok, "", `{"status":"accepted"}`)
+	assert.Equal(t, http.StatusConflict, recUnpaid.Code)
+	assertOrderErrCode(t, recUnpaid.Body.Bytes(), domain.ErrCodePaymentRequired)
+
+	_, err := env.pools.API.Exec(t.Context(), `UPDATE orders SET payment_status = 'PAID', paid_at = clock_timestamp() WHERE id = $1`, created.ID)
+	require.NoError(t, err)
+
+	recAcc := env.doJSON(t, http.MethodPost, "/api/orders/"+created.ID.String()+"/status", env.restTok, "", `{"status":"ACCEPTED"}`)
+	require.Equal(t, http.StatusOK, recAcc.Code, recAcc.Body.String())
+
+	recReady := env.doJSON(t, http.MethodPost, "/api/orders/"+created.ID.String()+"/status", env.restTok, "", `{"status":"READY"}`)
+	require.Equal(t, http.StatusOK, recReady.Code, recReady.Body.String())
+
+	var riverCount int
+	err = env.pools.API.QueryRow(t.Context(), `SELECT COUNT(*) FROM river_job WHERE kind = $1`, jobs.DispatchOrderArgs{}.Kind()).Scan(&riverCount)
+	require.NoError(t, err)
+	assert.Equal(t, 1, riverCount)
+
+	recPickupAdmin := env.doJSON(t, http.MethodPost, "/api/orders/"+created.ID.String()+"/status", env.adminTok, "", `{"status":"PICKED_UP"}`)
+	assert.Equal(t, http.StatusConflict, recPickupAdmin.Code)
+	assertOrderErrCode(t, recPickupAdmin.Body.Bytes(), domain.ErrCodeInvalidStateTransition)
+
+	offerID := uuid.New()
+	_, err = env.pools.API.Exec(t.Context(), `
+		INSERT INTO dispatch_offers (id, order_id, rider_id, attempt, status, expires_at)
+		VALUES ($1, $2, $3, 1, 'PENDING', clock_timestamp() + INTERVAL '30 seconds')
+	`, offerID, created.ID, env.riderID)
+	require.NoError(t, err)
+
+	recCancel := env.doJSON(t, http.MethodPost, "/api/orders/"+created.ID.String()+"/status", env.restTok, "", `{"status":"CANCELLED"}`)
+	require.Equal(t, http.StatusOK, recCancel.Code, recCancel.Body.String())
+
+	var offerStatus string
+	require.NoError(t, env.pools.API.QueryRow(t.Context(), `SELECT status FROM dispatch_offers WHERE id = $1`, offerID).Scan(&offerStatus))
+	assert.Equal(t, "EXPIRED", offerStatus)
+
+	var cancelledStatus, cancelledPay string
+	var cancelledSeq int
+	require.NoError(t, env.pools.API.QueryRow(t.Context(),
+		`SELECT status, payment_status, event_seq FROM orders WHERE id = $1`, created.ID,
+	).Scan(&cancelledStatus, &cancelledPay, &cancelledSeq))
+	assert.Equal(t, "CANCELLED", cancelledStatus)
+	assert.Equal(t, "REFUND_REQUIRED", cancelledPay)
+	assert.Equal(t, 4, cancelledSeq)
+
+	events := env.pub.snapshot()
+	require.Len(t, events, 3)
+	wantTypes := []string{"ORDER_ACCEPTED", "ORDER_READY", "ORDER_CANCELLED"}
+	for i, ev := range events {
+		assert.Equal(t, domain.TrackEventKindStateEvent, ev.Kind)
+		assert.Equal(t, created.ID, ev.OrderID)
+		assert.Equal(t, wantTypes[i], ev.EventType)
+	}
+
+	assert.Zero(t, pprof.Lookup("goroutineleak").Count())
+}
+
+func TestGetOrderRBACAndDeliveredDecrementsActiveOrders(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	env := setupOrdersTestEnv(t)
+
+	otherCustomerID := uuid.New()
+	seedActor(t, env.pools, otherCustomerID, domain.RoleCustomer, "cust-2")
+	otherCustTok, err := env.authSvc.IssueToken(otherCustomerID, domain.RoleCustomer, time.Hour)
+	require.NoError(t, err)
+
+	rec := env.doJSON(t, http.MethodPost, "/api/orders", env.customerTok, "idem-deliv-1",
+		`{"restaurant_id":"`+env.restaurantID.String()+`","items":[{"name":"paneer","qty":1,"price":250}],"dropoff":{"lat":12.98,"lng":77.60}}`)
+	require.Equal(t, http.StatusCreated, rec.Code)
+	var created struct {
+		ID uuid.UUID `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+
+	recForb := env.doJSON(t, http.MethodGet, "/api/orders/"+created.ID.String(), otherCustTok, "", "")
+	assert.Equal(t, http.StatusForbidden, recForb.Code)
+	assertOrderErrCode(t, recForb.Body.Bytes(), domain.ErrCodeForbidden)
+
+	recGet := env.doJSON(t, http.MethodGet, "/api/orders/"+created.ID.String(), env.customerTok, "", "")
+	require.Equal(t, http.StatusOK, recGet.Code)
+	assert.Contains(t, recGet.Body.String(), `"total":250`)
+
+	_, err = env.pools.API.Exec(t.Context(), `
+		UPDATE orders SET payment_status = 'PAID', status = 'READY', rider_id = $2, ready_at = clock_timestamp(), assigned_at = clock_timestamp() WHERE id = $1
+	`, created.ID, env.riderID)
+	require.NoError(t, err)
+	_, err = env.pools.API.Exec(t.Context(), `UPDATE riders SET active_orders = 1 WHERE id = $1`, env.riderID)
+	require.NoError(t, err)
+
+	recPick := env.doJSON(t, http.MethodPost, "/api/orders/"+created.ID.String()+"/status", env.riderTok, "", `{"status":"PICKED_UP"}`)
+	require.Equal(t, http.StatusOK, recPick.Code, recPick.Body.String())
+
+	recCantCancel := env.doJSON(t, http.MethodPost, "/api/orders/"+created.ID.String()+"/status", env.adminTok, "", `{"status":"CANCELLED"}`)
+	assert.Equal(t, http.StatusConflict, recCantCancel.Code)
+	assertOrderErrCode(t, recCantCancel.Body.Bytes(), domain.ErrCodeInvalidStateTransition)
+
+	recDeliv := env.doJSON(t, http.MethodPost, "/api/orders/"+created.ID.String()+"/status", env.riderTok, "", `{"status":"DELIVERED"}`)
+	require.Equal(t, http.StatusOK, recDeliv.Code, recDeliv.Body.String())
+
+	var activeOrders int
+	require.NoError(t, env.pools.API.QueryRow(t.Context(), `SELECT active_orders FROM riders WHERE id = $1`, env.riderID).Scan(&activeOrders))
+	assert.Equal(t, 0, activeOrders)
+
+	var delivStatus string
+	var pickedUpAt, deliveredAt *time.Time
+	var delivSeq int
+	require.NoError(t, env.pools.API.QueryRow(t.Context(),
+		`SELECT status, picked_up_at, delivered_at, event_seq FROM orders WHERE id = $1`, created.ID,
+	).Scan(&delivStatus, &pickedUpAt, &deliveredAt, &delivSeq))
+	assert.Equal(t, "DELIVERED", delivStatus)
+	assert.NotNil(t, pickedUpAt)
+	assert.NotNil(t, deliveredAt)
+	assert.Equal(t, 3, delivSeq)
+
+	assert.Zero(t, pprof.Lookup("goroutineleak").Count())
 }
