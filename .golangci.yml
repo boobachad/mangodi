@@ -101,6 +101,12 @@ linters:
               desc: "internal/domain must remain DB-free"
             - pkg: "github.com/redis/go-redis/v9"
               desc: "internal/domain must remain Redis-free"
+        no-humatest-in-prod:
+          files:
+            - "!$test"
+          deny:
+            - pkg: "github.com/danielgtaylor/huma/v2/humatest"
+              desc: "humatest is allowed in test files only"
 
   exclusions:
     rules:
