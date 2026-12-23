@@ -1,6 +1,7 @@
 package orders
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -150,6 +151,16 @@ func (h *Handler) createOrderIdempotentTx(
 			return fmt.Errorf("acquire advisory lock: %w", execErr)
 		}
 
+		found, replayStatus, replaySummary, lookupErr := lookupIdempotency(retryCtx, tx, actorID, idemKey, reqHash)
+		if lookupErr != nil {
+			return lookupErr
+		}
+		if found {
+			statusCode = replayStatus
+			summary = replaySummary
+			return nil
+		}
+
 		createdSummary, insertErr := insertNewOrder(retryCtx, tx, actorID, customerID, idemKey, reqHash, req)
 		if insertErr != nil {
 			return insertErr
@@ -162,6 +173,39 @@ func (h *Handler) createOrderIdempotentTx(
 		return 0, OrderSummary{}, err
 	}
 	return statusCode, summary, nil
+}
+
+func lookupIdempotency(
+	ctx context.Context,
+	tx pgx.Tx,
+	actorID uuid.UUID,
+	idemKey, reqHash string,
+) (bool, int, OrderSummary, error) {
+	var storedHash string
+	var statusCode int
+	var respBytes []byte
+	err := tx.QueryRow(ctx, `
+		SELECT request_hash, status_code, response_body
+		FROM idempotency_keys
+		WHERE actor_id = $1 AND key = $2
+	`, actorID, idemKey).Scan(&storedHash, &statusCode, &respBytes)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, 0, OrderSummary{}, nil
+	}
+	if err != nil {
+		return false, 0, OrderSummary{}, fmt.Errorf("query idempotency key: %w", err)
+	}
+	if storedHash != reqHash {
+		return false, 0, OrderSummary{}, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeIdempotencyMismatch, "idempotency key reused with different payload")
+	}
+
+	var summary OrderSummary
+	dec := json.NewDecoder(bytes.NewReader(respBytes))
+	dec.UseNumber()
+	if err := dec.Decode(&summary); err != nil {
+		return false, 0, OrderSummary{}, fmt.Errorf("decode cached idempotency response: %w", err)
+	}
+	return true, statusCode, summary, nil
 }
 
 func insertNewOrder(
