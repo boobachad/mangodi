@@ -76,6 +76,14 @@ func (h *Handler) Register(api huma.API) {
 		Tags:          []string{"Orders"},
 		MaxBodyBytes:  maxOrderBodyBytes,
 	}, h.handleCreateOrder)
+
+	huma.Register(api, huma.Operation{
+		OperationID: "get-order",
+		Method:      http.MethodGet,
+		Path:        "/api/orders/{id}",
+		Summary:     "Get order details",
+		Tags:        []string{"Orders"},
+	}, h.handleGetOrder)
 }
 
 func (h *Handler) authenticate(ctx context.Context, authHeader string) (auth.Claims, error) {
@@ -274,4 +282,161 @@ func insertNewOrder(
 		return OrderSummary{}, fmt.Errorf("insert idempotency key: %w", err)
 	}
 	return summary, nil
+}
+
+type GetOrderInput struct {
+	Authorization string `header:"Authorization"`
+	ID            string `path:"id"`
+}
+
+type OrderDetail struct {
+	ID            uuid.UUID            `json:"id"`
+	Status        domain.OrderStatus   `json:"status"`
+	Total         json.Number          `json:"total"`
+	PaymentStatus domain.PaymentStatus `json:"payment_status"`
+	RestaurantID  uuid.UUID            `json:"restaurant_id"`
+	CustomerID    uuid.UUID            `json:"customer_id"`
+	RiderID       *uuid.UUID           `json:"rider_id"`
+	ETASeconds    int                  `json:"eta_seconds"`
+	CreatedAt     time.Time            `json:"created_at"`
+	PaidAt        *time.Time           `json:"paid_at,omitempty"`
+	ReadyAt       *time.Time           `json:"ready_at,omitempty"`
+	AssignedAt    *time.Time           `json:"assigned_at,omitempty"`
+	PickedUpAt    *time.Time           `json:"picked_up_at,omitempty"`
+	DeliveredAt   *time.Time           `json:"delivered_at,omitempty"`
+	UpdatedAt     time.Time            `json:"updated_at"`
+}
+
+type OrderDetailOutput struct {
+	Body OrderDetail
+}
+
+func (h *Handler) handleGetOrder(ctx context.Context, input *GetOrderInput) (*OrderDetailOutput, error) {
+	claims, err := h.authenticate(ctx, input.Authorization)
+	if err != nil {
+		return nil, httpapi.ToHumaError(ctx, h.deps.Logger, err)
+	}
+	orderID, err := uuid.Parse(input.ID)
+	if err != nil {
+		return nil, httpapi.ToHumaError(ctx, h.deps.Logger, domain.NewAppError(http.StatusBadRequest, domain.ErrCodeBadRequest, "invalid order id"))
+	}
+
+	row, err := h.loadOrderWithRestaurant(ctx, orderID)
+	if err != nil {
+		return nil, httpapi.ToHumaError(ctx, h.deps.Logger, err)
+	}
+	if !canViewOrder(claims, row.CustomerID, row.RestaurantID, row.RiderID) {
+		return nil, httpapi.ToHumaError(ctx, h.deps.Logger, domain.NewAppError(http.StatusForbidden, domain.ErrCodeForbidden, "forbidden"))
+	}
+
+	detail := h.buildOrderDetail(ctx, row)
+	return &OrderDetailOutput{Body: detail}, nil
+}
+
+type orderWithRestaurant struct {
+	ID             uuid.UUID
+	CustomerID     uuid.UUID
+	RestaurantID   uuid.UUID
+	RiderID        *uuid.UUID
+	Status         domain.OrderStatus
+	PaymentStatus  domain.PaymentStatus
+	TotalScaled    int64
+	Dropoff        domain.Coords
+	RestCoords     domain.Coords
+	AvgPrepSeconds int
+	EventSeq       int
+	PaidAt         *time.Time
+	ReadyAt        *time.Time
+	AssignedAt     *time.Time
+	PickedUpAt     *time.Time
+	DeliveredAt    *time.Time
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+func (h *Handler) loadOrderWithRestaurant(ctx context.Context, orderID uuid.UUID) (orderWithRestaurant, error) {
+	var row orderWithRestaurant
+	var statusStr, payStr string
+	err := h.deps.Pool.QueryRow(ctx, `
+		SELECT o.id, o.customer_id, o.restaurant_id, o.rider_id, o.status, o.payment_status,
+		       o.total_scaled, o.dropoff_lat, o.dropoff_lng, o.event_seq,
+		       o.paid_at, o.ready_at, o.assigned_at, o.picked_up_at, o.delivered_at,
+		       o.created_at, o.updated_at, r.lat, r.lng, r.avg_prep_seconds
+		FROM orders o
+		JOIN restaurants r ON r.id = o.restaurant_id
+		WHERE o.id = $1
+	`, orderID).Scan(
+		&row.ID, &row.CustomerID, &row.RestaurantID, &row.RiderID, &statusStr, &payStr,
+		&row.TotalScaled, &row.Dropoff.Lat, &row.Dropoff.Lng, &row.EventSeq,
+		&row.PaidAt, &row.ReadyAt, &row.AssignedAt, &row.PickedUpAt, &row.DeliveredAt,
+		&row.CreatedAt, &row.UpdatedAt, &row.RestCoords.Lat, &row.RestCoords.Lng, &row.AvgPrepSeconds,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return orderWithRestaurant{}, domain.NewAppError(http.StatusNotFound, domain.ErrCodeNotFound, "order not found")
+	}
+	if err != nil {
+		return orderWithRestaurant{}, fmt.Errorf("load order: %w", err)
+	}
+	row.Status = domain.OrderStatus(statusStr)
+	row.PaymentStatus = domain.PaymentStatus(payStr)
+	return row, nil
+}
+
+func (h *Handler) buildOrderDetail(ctx context.Context, row orderWithRestaurant) OrderDetail {
+	riderLoc := h.fetchRiderLocation(ctx, row.Status, row.RiderID)
+	eta := domain.CalculateETA(domain.ETAInput{
+		Status:               row.Status,
+		HasRider:             row.RiderID != nil,
+		RemainingPrepSeconds: remainingPrep(row),
+		Restaurant:           row.RestCoords,
+		Dropoff:              row.Dropoff,
+		Rider:                riderLoc,
+	})
+	return OrderDetail{
+		ID:            row.ID,
+		Status:        row.Status,
+		Total:         domain.FormatScaledAmount(row.TotalScaled),
+		PaymentStatus: row.PaymentStatus,
+		RestaurantID:  row.RestaurantID,
+		CustomerID:    row.CustomerID,
+		RiderID:       row.RiderID,
+		ETASeconds:    eta,
+		CreatedAt:     row.CreatedAt,
+		PaidAt:        row.PaidAt,
+		ReadyAt:       row.ReadyAt,
+		AssignedAt:    row.AssignedAt,
+		PickedUpAt:    row.PickedUpAt,
+		DeliveredAt:   row.DeliveredAt,
+		UpdatedAt:     row.UpdatedAt,
+	}
+}
+
+func (h *Handler) fetchRiderLocation(ctx context.Context, status domain.OrderStatus, riderID *uuid.UUID) *domain.Coords {
+	if (status != domain.OrderStatusReady && status != domain.OrderStatusPickedUp) || riderID == nil || h.deps.RiderLocator == nil {
+		return nil
+	}
+	loc, err := h.deps.RiderLocator.GetRiderLocation(ctx, *riderID)
+	if err != nil {
+		return nil
+	}
+	return loc
+}
+
+func remainingPrep(row orderWithRestaurant) int {
+	return domain.RemainingPrepSeconds(row.Status, row.AvgPrepSeconds, row.CreatedAt, time.Now())
+}
+
+func canViewOrder(claims auth.Claims, customerID, restaurantID uuid.UUID, riderID *uuid.UUID) bool {
+	switch claims.Role {
+	case domain.RoleAdmin:
+		return true
+	case domain.RoleCustomer:
+		return claims.ActorID == customerID
+	case domain.RoleRestaurant:
+		return claims.ActorID == restaurantID
+	case domain.RoleRider:
+		return riderID != nil && claims.ActorID == *riderID
+	default:
+		return false
+	}
 }
