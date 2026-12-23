@@ -7,9 +7,11 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/danielgtaylor/huma/v2"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -177,6 +179,140 @@ func TestRouterCoreEndpointsAndUniformErrorEnvelope(t *testing.T) {
 	assert.Empty(t, rec.Header().Get("X-Secret-Header"))
 	assert.NotContains(t, rec.Body.String(), "raw sql secret")
 	assertErrorEnvelope(t, rec.Body.Bytes(), "INTERNAL_ERROR")
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/test/ratelimit", nil)
+	srv.Router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+	assert.Equal(t, "42", rec.Header().Get("Retry-After"))
+	assert.Equal(t, "600", rec.Header().Get("X-Ratelimit-Limit"))
+	assertErrorEnvelope(t, rec.Body.Bytes(), "RATE_LIMITED")
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/test/echo", bytes.NewBufferString(`{invalid`))
+	req.Header.Set("Content-Type", "application/json")
+	srv.Router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.NotContains(t, rec.Body.String(), "$schema")
+	assertErrorEnvelope(t, rec.Body.Bytes(), "BAD_REQUEST")
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/test/echo", bytes.NewBufferString(`{"count":1}`))
+	req.Header.Set("Content-Type", "text/plain")
+	srv.Router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusUnsupportedMediaType, rec.Code)
+	assert.NotContains(t, rec.Body.String(), "$schema")
+	assertErrorEnvelope(t, rec.Body.Bytes(), "BAD_REQUEST")
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/test/echo", bytes.NewBufferString(`{"count":0}`))
+	req.Header.Set("Content-Type", "application/json")
+	srv.Router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusUnprocessableEntity, rec.Code)
+	assert.NotContains(t, rec.Body.String(), "$schema")
+	assertErrorEnvelope(t, rec.Body.Bytes(), "VALIDATION_ERROR")
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/test/echo", bytes.NewBufferString(`{"count":5}`))
+	req.Header.Set("Content-Type", "application/json")
+	srv.Router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.NotContains(t, rec.Body.String(), "$schema")
+	assert.JSONEq(t, `{"count":5}`, rec.Body.String())
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/test/deadline", nil)
+	srv.Router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+
+	logBuf.Reset()
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/test/panic", nil)
+	srv.Router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+	reqID := rec.Header().Get("X-Request-ID")
+	assert.NotEmpty(t, reqID)
+	assert.Contains(t, logBuf.String(), reqID)
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/test/panic-flushed", nil)
+	srv.Router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Empty(t, rec.Body.String())
+
+	overlongID := strings.Repeat("a", 200)
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/healthz", nil)
+	req.Header.Set("X-Request-ID", overlongID)
+	srv.Router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	gotID := rec.Header().Get("X-Request-ID")
+	assert.NotEqual(t, overlongID, gotID)
+	_, parseErr := uuid.Parse(gotID)
+	assert.NoError(t, parseErr, "replaced X-Request-ID must be a valid UUID, got %q", gotID)
+}
+
+func TestForwardedProtoAndOriginVerify(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/docs", nil)
+	req.Header.Set("CloudFront-Forwarded-Proto", "https")
+	req.Header.Set("X-Forwarded-Proto", "http")
+	assert.Equal(t, "https", httpapi.PublicScheme(req))
+
+	req2 := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/docs", nil)
+	req2.Header.Set("X-Forwarded-Proto", "https")
+	assert.Equal(t, "https", httpapi.PublicScheme(req2))
+
+	authSvc, err := auth.NewService("test_jwt_secret_at_least_32_bytes!")
+	require.NoError(t, err)
+	srv := httpapi.NewServer(httpapi.Deps{
+		Auth:               authSvc,
+		OriginVerifySecret: "secret_origin_token",
+	})
+
+	rec := httptest.NewRecorder()
+	reqNonLoopback := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/healthz", nil)
+	reqNonLoopback.RemoteAddr = "203.0.113.10:44321"
+	srv.Router.ServeHTTP(rec, reqNonLoopback)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assertErrorEnvelope(t, rec.Body.Bytes(), "FORBIDDEN")
+
+	for _, proxyHdr := range []struct {
+		key string
+		val string
+	}{
+		{key: "X-Forwarded-For", val: "198.51.100.7"},
+		{key: "Forwarded", val: "for=198.51.100.7"},
+		{key: "X-Real-IP", val: "198.51.100.7"},
+		{key: "X-Forwarded-Host", val: "api.example.com"},
+	} {
+		rec = httptest.NewRecorder()
+		reqProxied := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/healthz", nil)
+		reqProxied.RemoteAddr = "127.0.0.1:54321"
+		reqProxied.Header.Set(proxyHdr.key, proxyHdr.val)
+		srv.Router.ServeHTTP(rec, reqProxied)
+		assert.Equal(t, http.StatusForbidden, rec.Code, "header %s should block loopback bypass", proxyHdr.key)
+		assertErrorEnvelope(t, rec.Body.Bytes(), "FORBIDDEN")
+	}
+
+	rec = httptest.NewRecorder()
+	reqValid := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/healthz", nil)
+	reqValid.RemoteAddr = "203.0.113.10:44321"
+	reqValid.Header.Set("X-Origin-Verify", "secret_origin_token")
+	srv.Router.ServeHTTP(rec, reqValid)
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	rec = httptest.NewRecorder()
+	reqLoopback := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/healthz", nil)
+	reqLoopback.RemoteAddr = "127.0.0.1:54321"
+	srv.Router.ServeHTTP(rec, reqLoopback)
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	httpSrv := httpapi.NewHTTPServer(":8080", srv.Router)
+	assert.Zero(t, httpSrv.WriteTimeout)
 }
 
 func assertErrorEnvelope(t *testing.T, body []byte, expectedCode string) {
