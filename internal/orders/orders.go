@@ -87,6 +87,14 @@ func (h *Handler) Register(api huma.API) {
 		Summary:     "Get order details",
 		Tags:        []string{"Orders"},
 	}, h.handleGetOrder)
+
+	huma.Register(api, huma.Operation{
+		OperationID: "update-order-status",
+		Method:      http.MethodPost,
+		Path:        "/api/orders/{id}/status",
+		Summary:     "Transition order lifecycle status",
+		Tags:        []string{"Orders"},
+	}, h.handleUpdateStatus)
 }
 
 func (h *Handler) authenticate(ctx context.Context, authHeader string) (auth.Claims, error) {

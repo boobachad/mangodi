@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -14,6 +16,7 @@ import (
 	"github.com/boobachad/mangodi/internal/db"
 	"github.com/boobachad/mangodi/internal/domain"
 	"github.com/boobachad/mangodi/internal/httpapi"
+	"github.com/boobachad/mangodi/internal/jobs"
 )
 
 type UpdateStatusInput struct {
@@ -41,9 +44,10 @@ func (h *Handler) handleUpdateStatus(ctx context.Context, input *UpdateStatusInp
 	}
 
 	var updated orderWithRestaurant
+	var eventType string
 	err = db.WithTxRetry(ctx, h.deps.Pool, func(txCtx context.Context, tx pgx.Tx) error {
 		var txErr error
-		updated, _, txErr = h.applyStatusTransitionTx(txCtx, tx, claims, orderID, target)
+		updated, eventType, txErr = h.applyStatusTransitionTx(txCtx, tx, claims, orderID, target)
 		return txErr
 	})
 	if err != nil {
@@ -52,6 +56,7 @@ func (h *Handler) handleUpdateStatus(ctx context.Context, input *UpdateStatusInp
 
 	riderLoc := h.fetchRiderLocation(ctx, updated.Status, updated.RiderID)
 	detail := h.buildOrderDetailWithLoc(updated, riderLoc)
+	h.publishStateEventWithLoc(ctx, updated, detail.ETASeconds, eventType, riderLoc)
 	return &OrderDetailOutput{Body: detail}, nil
 }
 
@@ -71,11 +76,12 @@ func (h *Handler) applyStatusTransitionTx(
 		return orderWithRestaurant{}, "", err
 	}
 
-	if err := updateOrderStatusRow(ctx, tx, &row, target, remainingPrep(row)); err != nil {
+	eventType, err := h.executeTransitionEffects(ctx, tx, &row, claims.ActorID, target)
+	if err != nil {
 		return orderWithRestaurant{}, "", err
 	}
 
-	return row, "", nil
+	return row, eventType, nil
 }
 
 func lockOrderForUpdate(ctx context.Context, tx pgx.Tx, orderID uuid.UUID) (orderWithRestaurant, error) {
@@ -113,10 +119,12 @@ func validateTransitionAndRole(claims auth.Claims, row orderWithRestaurant, targ
 		return validateAcceptTransition(claims, row)
 	case domain.OrderStatusReady:
 		return validateReadyTransition(claims, row)
+	case domain.OrderStatusPickedUp:
+		return validatePickupTransition(claims, row)
+	case domain.OrderStatusDelivered:
+		return validateDeliverTransition(claims, row)
 	case domain.OrderStatusCancelled:
 		return validateCancelTransition(claims, row)
-	case domain.OrderStatusPickedUp, domain.OrderStatusDelivered:
-		return domain.NewAppError(http.StatusConflict, domain.ErrCodeInvalidStateTransition, "unsupported transition")
 	case domain.OrderStatusPlaced:
 		return domain.NewAppError(http.StatusConflict, domain.ErrCodeInvalidStateTransition, "cannot transition back to PLACED")
 	default:
@@ -147,6 +155,38 @@ func validateReadyTransition(claims auth.Claims, row orderWithRestaurant) error 
 	return nil
 }
 
+func validatePickupTransition(claims auth.Claims, row orderWithRestaurant) error {
+	if claims.Role != domain.RoleRider && claims.Role != domain.RoleAdmin {
+		return domain.NewAppError(http.StatusForbidden, domain.ErrCodeForbidden, "only assigned rider or admin can mark order PICKED_UP")
+	}
+	if row.Status != domain.OrderStatusReady {
+		return domain.NewAppError(http.StatusConflict, domain.ErrCodeInvalidStateTransition, "order must be READY to transition to PICKED_UP")
+	}
+	if row.RiderID == nil {
+		return domain.NewAppError(http.StatusConflict, domain.ErrCodeInvalidStateTransition, "cannot mark unassigned order as PICKED_UP")
+	}
+	if claims.Role == domain.RoleRider && claims.ActorID != *row.RiderID {
+		return domain.NewAppError(http.StatusForbidden, domain.ErrCodeForbidden, "rider is not assigned to this order")
+	}
+	return nil
+}
+
+func validateDeliverTransition(claims auth.Claims, row orderWithRestaurant) error {
+	if claims.Role != domain.RoleRider && claims.Role != domain.RoleAdmin {
+		return domain.NewAppError(http.StatusForbidden, domain.ErrCodeForbidden, "only assigned rider or admin can mark order DELIVERED")
+	}
+	if row.Status != domain.OrderStatusPickedUp {
+		return domain.NewAppError(http.StatusConflict, domain.ErrCodeInvalidStateTransition, "order must be PICKED_UP to transition to DELIVERED")
+	}
+	if row.RiderID == nil {
+		return domain.NewAppError(http.StatusConflict, domain.ErrCodeInvalidStateTransition, "cannot deliver unassigned order")
+	}
+	if claims.Role == domain.RoleRider && claims.ActorID != *row.RiderID {
+		return domain.NewAppError(http.StatusForbidden, domain.ErrCodeForbidden, "rider is not assigned to this order")
+	}
+	return nil
+}
+
 func validateCancelTransition(claims auth.Claims, row orderWithRestaurant) error {
 	switch row.Status {
 	case domain.OrderStatusPlaced, domain.OrderStatusAccepted:
@@ -173,6 +213,99 @@ func isOwningRestaurantOrAdmin(claims auth.Claims, restaurantID uuid.UUID) bool 
 		return true
 	}
 	return claims.Role == domain.RoleRestaurant && claims.ActorID == restaurantID
+}
+
+func (h *Handler) executeTransitionEffects(
+	ctx context.Context,
+	tx pgx.Tx,
+	row *orderWithRestaurant,
+	actorID uuid.UUID,
+	target domain.OrderStatus,
+) (string, error) {
+	promisedETASec, err := h.applyRiderAndOfferSideEffects(ctx, tx, row, target)
+	if err != nil {
+		return "", err
+	}
+
+	if err := updateOrderStatusRow(ctx, tx, row, target, promisedETASec); err != nil {
+		return "", err
+	}
+
+	eventType := statusEventType(target)
+	metadata := "{}"
+	if target == domain.OrderStatusCancelled && row.PaymentStatus == domain.PaymentStatusRefundRequired {
+		metadata = `{"refund_required":true}`
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO order_events (order_id, order_seq, event_type, actor_id, metadata)
+		VALUES ($1, $2, $3, $4, $5::jsonb)
+	`, row.ID, row.EventSeq, eventType, actorID, metadata); err != nil {
+		return "", fmt.Errorf("insert order event %s: %w", eventType, err)
+	}
+
+	if err := h.enqueueTransitionJobs(ctx, tx, row, target); err != nil {
+		return "", err
+	}
+	return eventType, nil
+}
+
+func (h *Handler) enqueueTransitionJobs(ctx context.Context, tx pgx.Tx, row *orderWithRestaurant, target domain.OrderStatus) error {
+	if h.deps.RiverClient == nil {
+		return nil
+	}
+	if target == domain.OrderStatusReady {
+		if _, err := h.deps.RiverClient.InsertTx(ctx, tx, jobs.DispatchOrderArgs{
+			OrderID: row.ID,
+			Attempt: 1,
+		}, nil); err != nil {
+			return fmt.Errorf("enqueue dispatch job: %w", err)
+		}
+	}
+	if (target == domain.OrderStatusDelivered || target == domain.OrderStatusCancelled) && row.RiderID != nil {
+		if _, err := h.deps.RiverClient.InsertTx(ctx, tx, jobs.DispatchFreedSlotArgs{
+			RiderID:        *row.RiderID,
+			TriggerOrderID: row.ID,
+		}, nil); err != nil {
+			return fmt.Errorf("enqueue freed-slot dispatch job: %w", err)
+		}
+	}
+	return nil
+}
+
+func (h *Handler) applyRiderAndOfferSideEffects(ctx context.Context, tx pgx.Tx, row *orderWithRestaurant, target domain.OrderStatus) (int, error) {
+	var promisedETASec int
+	if target == domain.OrderStatusPickedUp && row.RiderID != nil {
+		if _, err := tx.Exec(ctx, `SELECT id FROM riders WHERE id = $1 FOR NO KEY UPDATE`, *row.RiderID); err != nil {
+			return 0, fmt.Errorf("lock rider on pickup: %w", err)
+		}
+		promisedETASec = domain.CalculateETA(domain.ETAInput{
+			Status:     domain.OrderStatusPickedUp,
+			HasRider:   true,
+			Restaurant: row.RestCoords,
+			Dropoff:    row.Dropoff,
+		})
+	}
+
+	// Strict global lock order: orders (already locked) -> riders -> dispatch_offers.
+	if (target == domain.OrderStatusDelivered || target == domain.OrderStatusCancelled) && row.RiderID != nil {
+		if _, err := tx.Exec(ctx, `SELECT id FROM riders WHERE id = $1 FOR NO KEY UPDATE`, *row.RiderID); err != nil {
+			return 0, fmt.Errorf("lock rider: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE riders SET active_orders = GREATEST(active_orders - 1, 0) WHERE id = $1`, *row.RiderID); err != nil {
+			return 0, fmt.Errorf("decrement rider active_orders: %w", err)
+		}
+	}
+
+	if target == domain.OrderStatusCancelled {
+		if _, err := tx.Exec(ctx, `
+			UPDATE dispatch_offers
+			SET status = 'EXPIRED', responded_at = clock_timestamp()
+			WHERE order_id = $1 AND status = 'PENDING'
+		`, row.ID); err != nil {
+			return 0, fmt.Errorf("expire pending offers on cancel: %w", err)
+		}
+	}
+	return promisedETASec, nil
 }
 
 func updateOrderStatusRow(ctx context.Context, tx pgx.Tx, row *orderWithRestaurant, target domain.OrderStatus, promisedETASec int) error {
@@ -220,4 +353,49 @@ func updateOrderStatusRow(ctx context.Context, tx pgx.Tx, row *orderWithRestaura
 	row.Status = target
 	row.PaymentStatus = nextPayStatus
 	return nil
+}
+
+func statusEventType(target domain.OrderStatus) string {
+	switch target {
+	case domain.OrderStatusAccepted:
+		return "ORDER_ACCEPTED"
+	case domain.OrderStatusReady:
+		return "ORDER_READY"
+	case domain.OrderStatusPickedUp:
+		return "ORDER_PICKED_UP"
+	case domain.OrderStatusDelivered:
+		return "ORDER_DELIVERED"
+	case domain.OrderStatusCancelled:
+		return "ORDER_CANCELLED"
+	case domain.OrderStatusPlaced:
+		return "ORDER_PLACED"
+	default:
+		return "ORDER_UPDATED"
+	}
+}
+
+func (h *Handler) publishStateEventWithLoc(ctx context.Context, row orderWithRestaurant, eta int, eventType string, riderLoc *domain.Coords) {
+	if h.deps.Publisher == nil {
+		return
+	}
+	var trackLoc *domain.Coords
+	if row.Status == domain.OrderStatusReady || row.Status == domain.OrderStatusPickedUp {
+		trackLoc = riderLoc
+	}
+	ev := domain.TrackEvent{
+		Kind:          domain.TrackEventKindStateEvent,
+		OrderSeq:      row.EventSeq,
+		OrderID:       row.ID,
+		Status:        row.Status,
+		RiderLocation: trackLoc,
+		ETASeconds:    eta,
+		EventType:     eventType,
+		OccurredAt:    time.Now().UTC(),
+	}
+	if err := h.deps.Publisher.PublishTrackEvent(ctx, ev); err != nil && h.deps.Logger != nil {
+		h.deps.Logger.WarnContext(ctx, "publish order state event failed",
+			slog.String("order_id", row.ID.String()),
+			slog.String("error", err.Error()),
+		)
+	}
 }
