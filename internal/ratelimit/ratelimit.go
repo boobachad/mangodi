@@ -197,7 +197,7 @@ func (m *humaRateLimitMiddleware) Handle(hctx huma.Context, next func(huma.Conte
 
 func isExemptPath(path string) bool {
 	switch path {
-	case "/", "/healthz", "/readyz", "/docs", "/openapi.yaml", "/openapi.json":
+	case "/", "/healthz", "/readyz", "/docs", "/openapi.yaml", "/openapi.json", "/api/payments/webhook":
 		return true
 	default:
 		return false
