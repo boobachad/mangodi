@@ -13,7 +13,10 @@ import (
 	"github.com/boobachad/mangodi/internal/domain"
 )
 
-const maxWebhookSkewSeconds = 300
+const (
+	maxWebhookSkewSeconds = 300
+	maxV1Signatures       = 8
+)
 
 type parsedSignature struct {
 	timestamp int64
@@ -53,34 +56,67 @@ func verifySignature(secret, header string, rawBody []byte, now time.Time) error
 func parseSignatureHeader(header string) (parsedSignature, error) {
 	var out parsedSignature
 	for part := range strings.SplitSeq(header, ",") {
-		trimmed := strings.TrimSpace(part)
-		if trimmed == "" {
-			continue
-		}
-		k, v, ok := strings.Cut(trimmed, "=")
-		if !ok {
-			continue
-		}
-		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		switch k {
-		case "t":
-			ts, err := strconv.ParseInt(v, 10, 64)
-			if err != nil {
-				return parsedSignature{}, domain.NewAppError(http.StatusUnauthorized, domain.ErrCodeUnauthorized, "invalid webhook timestamp")
-			}
-			out.timestamp = ts
-			out.hasTS = true
-		case "v1":
-			if v != "" {
-				out.v1Sigs = append(out.v1Sigs, v)
-			}
+		if err := applySignaturePart(&out, part); err != nil {
+			return parsedSignature{}, err
 		}
 	}
 	if !out.hasTS || len(out.v1Sigs) == 0 {
 		return parsedSignature{}, domain.NewAppError(http.StatusUnauthorized, domain.ErrCodeUnauthorized, "malformed webhook signature header")
 	}
 	return out, nil
+}
+
+func applySignaturePart(out *parsedSignature, part string) error {
+	trimmed := strings.TrimSpace(part)
+	if trimmed == "" {
+		return nil
+	}
+	k, v, ok := strings.Cut(trimmed, "=")
+	if !ok {
+		return nil
+	}
+	k = strings.TrimSpace(k)
+	v = strings.TrimSpace(v)
+	switch k {
+	case "t":
+		return parseSignatureTimestamp(out, v)
+	case "v1":
+		if v != "" {
+			if len(out.v1Sigs) >= maxV1Signatures {
+				return domain.NewAppError(http.StatusUnauthorized, domain.ErrCodeUnauthorized, "too many webhook signatures")
+			}
+			out.v1Sigs = append(out.v1Sigs, v)
+		}
+	}
+	return nil
+}
+
+func parseSignatureTimestamp(out *parsedSignature, v string) error {
+	if out.hasTS {
+		return domain.NewAppError(http.StatusUnauthorized, domain.ErrCodeUnauthorized, "duplicate webhook timestamp")
+	}
+	if !isASCIIDigits(v) {
+		return domain.NewAppError(http.StatusUnauthorized, domain.ErrCodeUnauthorized, "invalid webhook timestamp")
+	}
+	ts, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return domain.NewAppError(http.StatusUnauthorized, domain.ErrCodeUnauthorized, "invalid webhook timestamp")
+	}
+	out.timestamp = ts
+	out.hasTS = true
+	return nil
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func computeHMAC(secret string, ts int64, rawBody []byte) []byte {

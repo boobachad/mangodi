@@ -27,6 +27,7 @@ const (
 	sqlStateForeignKeyViolation     = "23503"
 	sqlStateUniqueViolation         = "23505"
 	uqPaymentEventsOneAppliedPerOrd = "uq_payment_events_one_applied_per_order"
+	maxWebhookBodyBytes             = 64 * 1024
 	maxWebhookEventIDLen            = 255
 	maxWebhookEventTypeLen          = 64
 	postCommitPublishTimeout        = 2 * time.Second
@@ -86,15 +87,23 @@ type webhookTxResult struct {
 
 func (h *Handler) Register(api huma.API) {
 	huma.Register(api, huma.Operation{
-		OperationID: "payment-webhook",
-		Method:      http.MethodPost,
-		Path:        "/api/payments/webhook",
-		Summary:     "Receive signed payment provider webhook events",
-		Tags:        []string{"Payments"},
+		OperationID:  "payment-webhook",
+		Method:       http.MethodPost,
+		Path:         "/api/payments/webhook",
+		Summary:      "Receive signed payment provider webhook events",
+		Tags:         []string{"Payments"},
+		MaxBodyBytes: maxWebhookBodyBytes,
 	}, h.handleWebhook)
+	if pathItem := api.OpenAPI().Paths["/api/payments/webhook"]; pathItem != nil && pathItem.Post != nil {
+		pathItem.Post.RequestBody = webhookRequestBody()
+	}
 }
 
 func (h *Handler) handleWebhook(ctx context.Context, input *WebhookInput) (*WebhookOutput, error) {
+	if len(input.RawBody) > maxWebhookBodyBytes {
+		return nil, httpapi.ToHumaError(ctx, h.deps.Logger,
+			domain.NewAppError(http.StatusRequestEntityTooLarge, domain.ErrCodePayloadTooLarge, "webhook payload exceeds 64 KB limit"))
+	}
 	if err := verifySignature(h.deps.WebhookSecret, input.Signature, input.RawBody, h.deps.Now()); err != nil {
 		return nil, httpapi.ToHumaError(ctx, h.deps.Logger, err)
 	}
@@ -344,4 +353,30 @@ func classifyPaymentInsertError(err error) (webhookTxResult, error) {
 		return webhookTxResult{duplicate: true}, nil
 	}
 	return webhookTxResult{}, fmt.Errorf("insert payment event: %w", err)
+}
+
+func webhookRequestBody() *huma.RequestBody {
+	return &huma.RequestBody{
+		Required: true,
+		Content: map[string]*huma.MediaType{
+			"application/json": {
+				Schema: &huma.Schema{
+					Type: huma.TypeObject,
+					Properties: map[string]*huma.Schema{
+						"id":   {Type: huma.TypeString},
+						"type": {Type: huma.TypeString},
+						"data": {
+							Type: huma.TypeObject,
+							Properties: map[string]*huma.Schema{
+								"order_id": {Type: huma.TypeString, Format: "uuid"},
+								"amount":   {Type: huma.TypeNumber},
+							},
+							Required: []string{"order_id", "amount"},
+						},
+					},
+					Required: []string{"id", "type", "data"},
+				},
+			},
+		},
+	}
 }
