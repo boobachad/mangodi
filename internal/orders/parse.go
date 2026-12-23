@@ -2,6 +2,8 @@ package orders
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,8 +17,10 @@ import (
 )
 
 const (
-	maxOrderItems  = 100
-	maxItemNameLen = 200
+	defaultDropoffOffsetDeg = 0.01
+	maxIdempotencyKeyLen    = 255
+	maxOrderItems           = 100
+	maxItemNameLen          = 200
 )
 
 type NormalizedItem struct {
@@ -31,6 +35,22 @@ type parsedOrderRequest struct {
 	Items        []NormalizedItem
 	TotalScaled  int64
 	Dropoff      *domain.Coords
+}
+
+type canonicalHashPayload struct {
+	CustomerID   uuid.UUID        `json:"customer_id"`
+	RestaurantID uuid.UUID        `json:"restaurant_id"`
+	Items        []NormalizedItem `json:"items"`
+	TotalScaled  int64            `json:"total_scaled"`
+	Dropoff      *domain.Coords   `json:"dropoff,omitempty"`
+}
+
+func validateIdempotencyKey(key string) error {
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" || len(trimmed) > maxIdempotencyKeyLen {
+		return domain.NewAppError(http.StatusBadRequest, domain.ErrCodeBadRequest, "Idempotency-Key header is required (1-255 chars)")
+	}
+	return nil
 }
 
 func parseCreateOrderBody(raw []byte) (parsedOrderRequest, error) {
@@ -478,4 +498,32 @@ func mulInt64Exact(a, b int64) (int64, error) {
 		return 0, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "item line total overflow")
 	}
 	return a * b, nil
+}
+
+func computeRequestHash(customerID uuid.UUID, req parsedOrderRequest) (string, error) {
+	canonical := canonicalHashPayload{
+		CustomerID:   customerID,
+		RestaurantID: req.RestaurantID,
+		Items:        req.Items,
+		TotalScaled:  req.TotalScaled,
+		Dropoff:      req.Dropoff,
+	}
+	b, err := json.Marshal(canonical)
+	if err != nil {
+		return "", fmt.Errorf("marshal canonical request: %w", err)
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func defaultDropoffCoords(rest domain.Coords) domain.Coords {
+	lat := rest.Lat + defaultDropoffOffsetDeg
+	if lat > 90 {
+		lat = rest.Lat - defaultDropoffOffsetDeg
+	}
+	lng := rest.Lng + defaultDropoffOffsetDeg
+	if lng > 180 {
+		lng = rest.Lng - defaultDropoffOffsetDeg
+	}
+	return domain.Coords{Lat: lat, Lng: lng}
 }
