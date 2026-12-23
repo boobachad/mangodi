@@ -58,3 +58,26 @@ func ValidCoords(lat, lng float64) bool {
 	}
 	return lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180
 }
+
+type PaymentStatus string
+
+const (
+	PaymentStatusPending        PaymentStatus = "PENDING"
+	PaymentStatusPaid           PaymentStatus = "PAID"
+	PaymentStatusFailed         PaymentStatus = "FAILED"
+	PaymentStatusRefundRequired PaymentStatus = "REFUND_REQUIRED"
+)
+
+func (p PaymentStatus) Valid() bool {
+	switch p {
+	case PaymentStatusPending, PaymentStatusPaid, PaymentStatusFailed, PaymentStatusRefundRequired:
+		return true
+	}
+	return false
+}
+
+type TrackEventKind string
+
+const (
+	TrackEventKindStateEvent TrackEventKind = "state_event"
+)
