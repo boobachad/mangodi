@@ -174,6 +174,7 @@ func (m *humaRateLimitMiddleware) Handle(hctx huma.Context, next func(huma.Conte
 		return
 	}
 
+	hctx = huma.WithContext(hctx, auth.WithClaims(hctx.Context(), claims))
 	reqCtx := hctx.Context()
 	res, err := m.limiter.Allow(reqCtx, claims.ActorID.String(), GroupAPI, m.limiter.cfg.APIRPM)
 	if err != nil {
@@ -186,7 +187,8 @@ func (m *humaRateLimitMiddleware) Handle(hctx huma.Context, next func(huma.Conte
 
 	applyHeaders(hctx, Headers(res))
 	if !res.Allowed {
-		_ = huma.WriteErr(m.api, hctx, http.StatusTooManyRequests, "rate limit exceeded", ErrorWithHeaders(res))
+		_ = huma.WriteErr(m.api, hctx, http.StatusTooManyRequests, "rate limit exceeded",
+			httpapi.NewAPIError(http.StatusTooManyRequests, domain.ErrCodeRateLimited, "rate limit exceeded"))
 		return
 	}
 
