@@ -9,7 +9,7 @@ import (
 	"github.com/boobachad/mangodi/internal/config"
 )
 
-func TestLoadRejectsShortJWTSecret(t *testing.T) {
+func TestLoadRejectsShortOrDuplicateJWTSecret(t *testing.T) {
 	t.Setenv("PORT", "8080")
 	t.Setenv("DATABASE_URL", testDBURL)
 	t.Setenv("REDIS_URL", testRedisURL)
@@ -19,7 +19,14 @@ func TestLoadRejectsShortJWTSecret(t *testing.T) {
 	_, err := config.Load()
 	require.ErrorContains(t, err, "JWT_SECRET must be at least 32 bytes")
 
+	const shared = "shared_secret_that_is_at_least_32_bytes_long"
+	t.Setenv("JWT_SECRET", shared)
+	t.Setenv("PAYMENT_WEBHOOK_SECRET", shared)
+	_, err = config.Load()
+	require.ErrorContains(t, err, "JWT_SECRET must not equal PAYMENT_WEBHOOK_SECRET")
+
 	t.Setenv("JWT_SECRET", "distinct_jwt_secret_at_least_32_bytes_long")
+	t.Setenv("PAYMENT_WEBHOOK_SECRET", "whsec_test_webhook_secret")
 	_, err = config.Load()
 	require.NoError(t, err)
 }
@@ -30,6 +37,7 @@ func TestLoadRejectsDefaultDevJWTSecretOutsideDevTest(t *testing.T) {
 	t.Setenv("DATABASE_URL", testDBURL)
 	t.Setenv("REDIS_URL", testRedisURL)
 	t.Setenv("JWT_SECRET", devDefault)
+	t.Setenv("PAYMENT_WEBHOOK_SECRET", "whsec_test_webhook_secret")
 
 	t.Setenv("APP_ENV", "")
 	_, err := config.Load()

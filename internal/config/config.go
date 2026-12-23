@@ -113,6 +113,9 @@ func (c Config) validateJWTSecret() error {
 	if len(c.JWTSecret) < minJWTSecretLen {
 		return fmt.Errorf("JWT_SECRET must be at least %d bytes", minJWTSecretLen)
 	}
+	if c.PaymentWebhookSecret != "" && c.JWTSecret == c.PaymentWebhookSecret {
+		return errors.New("JWT_SECRET must not equal PAYMENT_WEBHOOK_SECRET")
+	}
 	if c.AppEnv != "development" && c.AppEnv != "test" && isDevDefaultPlaceholder(c.JWTSecret) {
 		return errors.New("JWT_SECRET must not use the default development secret outside development/test")
 	}
