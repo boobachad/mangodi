@@ -65,6 +65,7 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato_dev_password}@postgres:5432/${POSTGRES_DB:-tomato}?sslmode=disable
       REDIS_URL: redis://redis:6379/0
       JWT_SECRET: ${JWT_SECRET:-dev_local_jwt_secret_change_me_32b}
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-whsec_local_dev_webhook_secret}
       RATE_LIMIT_API_RPM: ${RATE_LIMIT_API_RPM:-600}
       ORIGIN_VERIFY_SECRET: ${ORIGIN_VERIFY_SECRET:-}
     logging:

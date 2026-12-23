@@ -24,13 +24,14 @@ const (
 )
 
 type Config struct {
-	AppEnv             string
-	Port               string
-	DatabaseURL        string
-	RedisURL           string
-	JWTSecret          string
-	RateLimitAPIRPM    int
-	OriginVerifySecret string
+	AppEnv               string
+	Port                 string
+	DatabaseURL          string
+	RedisURL             string
+	JWTSecret            string
+	PaymentWebhookSecret string
+	RateLimitAPIRPM      int
+	OriginVerifySecret   string
 }
 
 func Load() (Config, error) {
@@ -40,13 +41,14 @@ func Load() (Config, error) {
 	}
 
 	cfg := Config{
-		AppEnv:             strings.ToLower(envOrDefault("APP_ENV", defaultAppEnv)),
-		Port:               envOrDefault("PORT", defaultPort),
-		DatabaseURL:        strings.TrimSpace(os.Getenv("DATABASE_URL")),
-		RedisURL:           strings.TrimSpace(os.Getenv("REDIS_URL")),
-		JWTSecret:          strings.TrimSpace(os.Getenv("JWT_SECRET")),
-		RateLimitAPIRPM:    rpm,
-		OriginVerifySecret: strings.TrimSpace(os.Getenv("ORIGIN_VERIFY_SECRET")),
+		AppEnv:               strings.ToLower(envOrDefault("APP_ENV", defaultAppEnv)),
+		Port:                 envOrDefault("PORT", defaultPort),
+		DatabaseURL:          strings.TrimSpace(os.Getenv("DATABASE_URL")),
+		RedisURL:             strings.TrimSpace(os.Getenv("REDIS_URL")),
+		JWTSecret:            strings.TrimSpace(os.Getenv("JWT_SECRET")),
+		PaymentWebhookSecret: strings.TrimSpace(os.Getenv("PAYMENT_WEBHOOK_SECRET")),
+		RateLimitAPIRPM:      rpm,
+		OriginVerifySecret:   strings.TrimSpace(os.Getenv("ORIGIN_VERIFY_SECRET")),
 	}
 
 	if err := cfg.validate(); err != nil {
@@ -77,6 +79,7 @@ func (c Config) LogValue() slog.Value {
 		slog.String("database_url", redactSecret(c.DatabaseURL)),
 		slog.String("redis_url", redactSecret(c.RedisURL)),
 		slog.String("jwt_secret", redactSecret(c.JWTSecret)),
+		slog.String("payment_webhook_secret", redactSecret(c.PaymentWebhookSecret)),
 		slog.Int("rate_limit_api_rpm", c.RateLimitAPIRPM),
 		slog.String("origin_verify_secret", redactSecret(c.OriginVerifySecret)),
 	)
