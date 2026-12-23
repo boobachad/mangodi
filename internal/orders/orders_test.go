@@ -78,7 +78,7 @@ func setupOrdersTestEnv(t *testing.T) *testEnv {
 	t.Cleanup(pools.Close)
 
 	require.NoError(t, db.Migrate(ctx, pools, db.FindMigrationsDir()))
-	truncateTables(t, pools)
+	testutil.ResetDB(t, ctx, pools)
 
 	riverClient, err := river.NewClient(riverpgxv5.New(pools.River), &river.Config{})
 	require.NoError(t, err)
@@ -136,15 +136,6 @@ func setupOrdersTestEnv(t *testing.T) *testEnv {
 	require.NoError(t, err)
 
 	return env
-}
-
-func truncateTables(t *testing.T, pools *db.Pools) {
-	t.Helper()
-	_, err := pools.API.Exec(t.Context(), `
-		TRUNCATE dispatch_offers, order_events, payment_events, idempotency_keys, orders, riders, restaurants, users RESTART IDENTITY CASCADE;
-		DO $$ BEGIN IF to_regclass('public.river_job') IS NOT NULL THEN TRUNCATE river_job RESTART IDENTITY CASCADE; END IF; END $$;
-	`)
-	require.NoError(t, err)
 }
 
 func seedActor(t *testing.T, pools *db.Pools, id uuid.UUID, role domain.Role, name string) {

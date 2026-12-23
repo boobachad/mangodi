@@ -79,10 +79,7 @@ func setupPaymentsTestEnv(t *testing.T) *paymentTestEnv {
 	t.Cleanup(pools.Close)
 
 	require.NoError(t, db.Migrate(ctx, pools, db.FindMigrationsDir()))
-	_, err = pools.API.Exec(ctx, `
-		TRUNCATE dispatch_offers, order_events, payment_events, idempotency_keys, orders, riders, restaurants, users RESTART IDENTITY CASCADE;
-	`)
-	require.NoError(t, err)
+	testutil.ResetDB(t, ctx, pools)
 
 	authSvc, err := auth.NewService("test-payments-jwt-secret-32-bytes!!")
 	require.NoError(t, err)

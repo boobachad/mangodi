@@ -9,6 +9,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
+
+	"github.com/boobachad/mangodi/internal/db"
 )
 
 const (
@@ -59,4 +61,20 @@ func AcquireDBLock(t *testing.T, dbURL string) *pgx.Conn {
 		_ = conn.Close(closeCtx)
 	})
 	return conn
+}
+
+func ResetDB(t *testing.T, ctx context.Context, pools *db.Pools) {
+	t.Helper()
+	_, err := pools.API.Exec(ctx, `
+		TRUNCATE dispatch_offers, order_events, payment_events, idempotency_keys, orders, riders, restaurants, users RESTART IDENTITY CASCADE;
+	`)
+	require.NoError(t, err)
+
+	var hasRiver bool
+	err = pools.API.QueryRow(ctx, `SELECT to_regclass('public.river_job') IS NOT NULL`).Scan(&hasRiver)
+	require.NoError(t, err)
+	if hasRiver {
+		_, err = pools.API.Exec(ctx, `TRUNCATE river_job RESTART IDENTITY CASCADE`)
+		require.NoError(t, err)
+	}
 }
