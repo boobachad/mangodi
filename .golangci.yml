@@ -120,3 +120,6 @@ linters:
       - path: 'internal/httpapi/errors\.go'
         linters:
           - gochecknoglobals
+      - path: 'internal/ratelimit/'
+        linters:
+          - gochecknoglobals
