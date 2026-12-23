@@ -3,6 +3,7 @@ package orders
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"strings"
@@ -59,7 +60,14 @@ func parseCreateOrderBody(raw []byte) (parsedOrderRequest, error) {
 		return parsedOrderRequest{}, err
 	}
 
+	dropoffVal, hasDropoff, err := parseDropoffObjectKey(payload, "dropoff")
+	if err != nil {
+		return parsedOrderRequest{}, err
+	}
 	var dropoff *domain.Coords
+	if hasDropoff {
+		dropoff = &dropoffVal
+	}
 
 	return parsedOrderRequest{
 		RestaurantID: restID,
@@ -200,6 +208,59 @@ func resolveFallbackTotal(rawTotal any, hasTotal bool) (int64, error) {
 		return 0, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "total must be greater than zero")
 	}
 	return totalScaled, nil
+}
+
+func parseDropoffObjectKey(payload map[string]any, key string) (domain.Coords, bool, error) {
+	raw, exists := payload[key]
+	if !exists || raw == nil {
+		return domain.Coords{}, false, nil
+	}
+	obj, ok := raw.(map[string]any)
+	if !ok {
+		return domain.Coords{}, false, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, key+" must be an object with lat and lng")
+	}
+	c, err := parseCoordsObject(obj)
+	if err != nil {
+		return domain.Coords{}, false, err
+	}
+	return c, true, nil
+}
+
+func parseCoordsObject(obj map[string]any) (domain.Coords, error) {
+	latRaw, hasLat := obj["lat"]
+	lngRaw, hasLng := obj["lng"]
+	if !hasLat || !hasLng {
+		return domain.Coords{}, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "dropoff lat and lng are required")
+	}
+	return parseCoordsPair(latRaw, lngRaw)
+}
+
+func parseCoordsPair(latRaw, lngRaw any) (domain.Coords, error) {
+	lat, err := toFloat64(latRaw)
+	if err != nil {
+		return domain.Coords{}, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "invalid dropoff lat")
+	}
+	lng, err := toFloat64(lngRaw)
+	if err != nil {
+		return domain.Coords{}, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "invalid dropoff lng")
+	}
+	if !domain.ValidCoords(lat, lng) {
+		return domain.Coords{}, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "dropoff coordinates out of valid range")
+	}
+	return domain.Coords{Lat: lat, Lng: lng}, nil
+}
+
+func toFloat64(raw any) (float64, error) {
+	switch v := raw.(type) {
+	case json.Number:
+		return v.Float64()
+	case float64:
+		return v, nil
+	case int:
+		return float64(v), nil
+	default:
+		return 0, fmt.Errorf("unsupported number type %T", raw)
+	}
 }
 
 func parsePositiveInt(raw any) (int, error) {
