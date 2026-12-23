@@ -5,16 +5,21 @@ import "errors"
 type ErrorCode string
 
 const (
-	ErrCodeBadRequest         ErrorCode = "BAD_REQUEST"
-	ErrCodeUnauthorized       ErrorCode = "UNAUTHORIZED"
-	ErrCodeForbidden          ErrorCode = "FORBIDDEN"
-	ErrCodeNotFound           ErrorCode = "NOT_FOUND"
-	ErrCodeMethodNotAllowed   ErrorCode = "METHOD_NOT_ALLOWED"
-	ErrCodeValidationError    ErrorCode = "VALIDATION_ERROR"
-	ErrCodePayloadTooLarge    ErrorCode = "PAYLOAD_TOO_LARGE"
-	ErrCodeRateLimited        ErrorCode = "RATE_LIMITED"
-	ErrCodeServiceUnavailable ErrorCode = "SERVICE_UNAVAILABLE"
-	ErrCodeInternalError      ErrorCode = "INTERNAL_ERROR"
+	ErrCodeBadRequest              ErrorCode = "BAD_REQUEST"
+	ErrCodeUnauthorized            ErrorCode = "UNAUTHORIZED"
+	ErrCodeForbidden               ErrorCode = "FORBIDDEN"
+	ErrCodeNotFound                ErrorCode = "NOT_FOUND"
+	ErrCodeMethodNotAllowed        ErrorCode = "METHOD_NOT_ALLOWED"
+	ErrCodeConflict                ErrorCode = "CONFLICT"
+	ErrCodePaymentRequired         ErrorCode = "PAYMENT_REQUIRED"
+	ErrCodeInvalidStateTransition  ErrorCode = "INVALID_STATE_TRANSITION"
+	ErrCodeIdempotencyMismatch     ErrorCode = "IDEMPOTENCY_MISMATCH"
+	ErrCodeWebhookTimestampExpired ErrorCode = "WEBHOOK_TIMESTAMP_EXPIRED"
+	ErrCodeValidationError         ErrorCode = "VALIDATION_ERROR"
+	ErrCodePayloadTooLarge         ErrorCode = "PAYLOAD_TOO_LARGE"
+	ErrCodeRateLimited             ErrorCode = "RATE_LIMITED"
+	ErrCodeServiceUnavailable      ErrorCode = "SERVICE_UNAVAILABLE"
+	ErrCodeInternalError           ErrorCode = "INTERNAL_ERROR"
 )
 
 // Error lets ErrorCode constants be matched as sentinel errors with errors.Is.
