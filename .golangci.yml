@@ -101,6 +101,8 @@ linters:
               desc: "internal/domain must remain DB-free"
             - pkg: "github.com/redis/go-redis/v9"
               desc: "internal/domain must remain Redis-free"
+            - pkg: "github.com/riverqueue/river"
+              desc: "Put River job args in internal/jobs, keep internal/domain pure"
         no-humatest-in-prod:
           files:
             - "!$test"
