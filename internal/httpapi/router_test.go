@@ -34,6 +34,10 @@ type testEchoOutput struct {
 	}
 }
 
+type testTrackInput struct {
+	ID string `path:"id"`
+}
+
 func TestRouterCoreEndpointsAndUniformErrorEnvelope(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
@@ -43,8 +47,9 @@ func TestRouterCoreEndpointsAndUniformErrorEnvelope(t *testing.T) {
 	require.NoError(t, err)
 
 	srv := httpapi.NewServer(httpapi.Deps{
-		Logger: logger,
-		Auth:   authSvc,
+		Logger:  logger,
+		Auth:    authSvc,
+		Metrics: telemetry.NewMetrics(),
 		HealthCheck: func(_ context.Context) error {
 			return nil
 		},
@@ -102,19 +107,27 @@ func TestRouterCoreEndpointsAndUniformErrorEnvelope(t *testing.T) {
 		return out, nil
 	})
 
+	huma.Register(srv.API, huma.Operation{
+		OperationID: "test-track-err",
+		Method:      http.MethodGet,
+		Path:        "/api/orders/{id}/track",
+	}, func(_ context.Context, _ *testTrackInput) (*struct{}, error) {
+		return nil, httpapi.NewAPIError(http.StatusNotFound, domain.ErrCodeNotFound, "order not found")
+	})
+
 	srv.Router.Get("/api/test/panic", func(_ http.ResponseWriter, _ *http.Request) {
 		panic("boom panic")
 	})
 
 	srv.Router.Get("/api/test/panic-flushed", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Type", "text/event-stream")
 		if flusher, ok := w.(http.Flusher); ok {
 			flusher.Flush()
 		}
 		panic("late flushed stream panic")
 	})
 
-	srv.Router.Get("/api/test/deadline", func(w http.ResponseWriter, r *http.Request) {
+	srv.Router.Get("/api/orders/a/b/track", func(w http.ResponseWriter, r *http.Request) {
 		if _, ok := r.Context().Deadline(); !ok {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
@@ -221,7 +234,14 @@ func TestRouterCoreEndpointsAndUniformErrorEnvelope(t *testing.T) {
 	assert.JSONEq(t, `{"count":5}`, rec.Body.String())
 
 	rec = httptest.NewRecorder()
-	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/test/deadline", nil)
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/orders/abc/track", nil)
+	srv.Router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+	assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+	assertErrorEnvelope(t, rec.Body.Bytes(), "NOT_FOUND")
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/orders/a/b/track", nil)
 	srv.Router.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
@@ -270,6 +290,7 @@ func TestForwardedProtoAndOriginVerify(t *testing.T) {
 	require.NoError(t, err)
 	srv := httpapi.NewServer(httpapi.Deps{
 		Auth:               authSvc,
+		Metrics:            telemetry.NewMetrics(),
 		OriginVerifySecret: "secret_origin_token",
 	})
 

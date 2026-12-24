@@ -12,12 +12,13 @@ import (
 
 	"github.com/boobachad/mangodi/internal/auth"
 	"github.com/boobachad/mangodi/internal/domain"
+	"github.com/boobachad/mangodi/internal/telemetry"
 )
 
 const (
-	requestTimeout    = 15 * time.Second
-	readTimeout       = 15 * time.Second
-	readHeaderTimeout = 5 * time.Second
+	nonSSERequestTimeout = 15 * time.Second
+	readTimeout          = 15 * time.Second
+	readHeaderTimeout    = 5 * time.Second
 	// Keep IdleTimeout strictly above CloudFront's 60s origin keep-alive to prevent FIN/502 races.
 	idleTimeout        = 65 * time.Second
 	healthCheckTimeout = 1 * time.Second
@@ -26,6 +27,7 @@ const (
 type Deps struct {
 	Logger             *slog.Logger
 	Auth               *auth.Service
+	Metrics            *telemetry.Metrics
 	HealthCheck        func(ctx context.Context) error
 	ReadyCheck         func(ctx context.Context) error
 	OriginVerifySecret string
@@ -55,7 +57,7 @@ func NewServer(deps Deps) *Server {
 	r.Use(NoStoreMiddleware)
 	r.Use(OriginVerifyMiddleware(deps.OriginVerifySecret))
 	r.Use(ForwardedProtoMiddleware)
-	r.Use(TimeoutMiddleware(requestTimeout))
+	r.Use(NonSSETimeoutMiddleware(nonSSERequestTimeout))
 
 	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
 		WriteError(w, http.StatusNotFound, domain.ErrCodeNotFound, "route not found")
@@ -135,7 +137,7 @@ func registerReadyRoute(api huma.API, logger *slog.Logger, check func(ctx contex
 	})
 }
 
-// NewHTTPServer leaves WriteTimeout at 0; standard routes rely on chi's TimeoutMiddleware.
+// NewHTTPServer leaves WriteTimeout at 0 for long-lived SSE streams; non-SSE routes use chi's timeout.
 func NewHTTPServer(addr string, handler http.Handler) *http.Server {
 	return &http.Server{
 		Addr:              addr,

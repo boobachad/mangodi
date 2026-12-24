@@ -45,6 +45,7 @@ func RequestIDMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// ForwardedProtoMiddleware normalizes X-Forwarded-Proto for Huma /docs and downstream handlers.
 func ForwardedProtoMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		scheme := PublicScheme(r)
@@ -53,11 +54,40 @@ func ForwardedProtoMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// NoStoreMiddleware sets Cache-Control: no-store on standard routes and on
+// 4xx/5xx SSE /track errors while letting live SSE streams send no-cache.
 func NoStoreMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		next.ServeHTTP(w, r)
+		if !isSSETrackPath(r.URL.Path) {
+			w.Header().Set("Cache-Control", "no-store")
+			next.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(&sseErrorNoStoreWriter{ResponseWriter: w}, r)
 	})
+}
+
+type sseErrorNoStoreWriter struct {
+	http.ResponseWriter
+}
+
+func (w *sseErrorNoStoreWriter) WriteHeader(code int) {
+	if code >= http.StatusBadRequest {
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *sseErrorNoStoreWriter) Flush() {
+	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+		return
+	}
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func (w *sseErrorNoStoreWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 // OriginVerifyMiddleware enforces X-Origin-Verify when secret is non-empty,
@@ -83,9 +113,15 @@ func OriginVerifyMiddleware(secret string) func(http.Handler) http.Handler {
 	}
 }
 
-func TimeoutMiddleware(d time.Duration) func(http.Handler) http.Handler {
+// NonSSETimeoutMiddleware bounds non-SSE request contexts to d while keeping
+// SSE /track streams unbounded (paired with http.Server.WriteTimeout = 0).
+func NonSSETimeoutMiddleware(d time.Duration) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if isSSETrackPath(r.URL.Path) {
+				next.ServeHTTP(w, r)
+				return
+			}
 			ctx, cancel := context.WithTimeout(r.Context(), d)
 			defer cancel()
 			next.ServeHTTP(w, r.WithContext(ctx))
@@ -158,14 +194,19 @@ func (w *commitTrackingWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
-func AuthenticateRequest(r *http.Request, authSvc *auth.Service) (auth.Claims, error) {
-	return authSvc.VerifyToken(extractBearerToken(r.Header.Get("Authorization")))
+// AuthenticateRequest verifies a Bearer JWT (and optionally ?token= for SSE /track).
+func AuthenticateRequest(r *http.Request, authSvc *auth.Service, allowQueryToken bool) (auth.Claims, error) {
+	tokenStr := extractBearerToken(r.Header.Get("Authorization"))
+	if tokenStr == "" && allowQueryToken {
+		tokenStr = strings.TrimSpace(r.URL.Query().Get("token"))
+	}
+	return authSvc.VerifyToken(tokenStr)
 }
 
-func RequireAuth(authSvc *auth.Service) func(http.Handler) http.Handler {
+func RequireAuth(authSvc *auth.Service, allowQueryToken bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			claims, err := AuthenticateRequest(r, authSvc)
+			claims, err := AuthenticateRequest(r, authSvc, allowQueryToken)
 			if err != nil {
 				msg := "unauthorized"
 				if appErr, ok := domain.AsAppError(err); ok && appErr.Status < http.StatusInternalServerError {
@@ -207,6 +248,15 @@ func isInvalidRequestIDRune(r rune) bool {
 	default:
 		return true
 	}
+}
+
+func isSSETrackPath(path string) bool {
+	rest, ok := strings.CutPrefix(path, "/api/orders/")
+	if !ok {
+		return false
+	}
+	id, ok := strings.CutSuffix(rest, "/track")
+	return ok && id != "" && !strings.ContainsRune(id, '/')
 }
 
 func isDirectLoopback(r *http.Request) bool {
