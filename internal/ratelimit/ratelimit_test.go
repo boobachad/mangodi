@@ -35,6 +35,7 @@ type testEnv struct {
 	lockConn *pgx.Conn
 	redis    *redis.Client
 	authSvc  *auth.Service
+	metrics  *telemetry.Metrics
 }
 
 func setupTestEnv(t *testing.T) *testEnv {
@@ -58,6 +59,7 @@ func setupTestEnv(t *testing.T) *testEnv {
 		lockConn: lockConn,
 		redis:    rdb,
 		authSvc:  authSvc,
+		metrics:  telemetry.NewMetrics(),
 	}
 }
 
@@ -75,7 +77,7 @@ func TestRateLimiter_SameMillisecondBurstAndPositiveTTL(t *testing.T) {
 	env := setupTestEnv(t)
 
 	logger := telemetry.NewLogger(io.Discard)
-	limiter := ratelimit.NewLimiter(env.redis, ratelimit.Config{APIRPM: 5}, logger)
+	limiter := ratelimit.NewLimiter(env.redis, ratelimit.Config{APIRPM: 5, LocationRPM: 60}, logger)
 
 	actorID := uuid.New()
 	const workers = 20
@@ -130,11 +132,15 @@ func TestRateLimiter_HumaMiddleware_PerActorIsolationHeadersAndExemptions(t *tes
 
 	logger := telemetry.NewLogger(io.Discard)
 	srv := httpapi.NewServer(httpapi.Deps{
-		Logger: logger,
-		Auth:   env.authSvc,
+		Logger:  logger,
+		Auth:    env.authSvc,
+		Metrics: env.metrics,
 	})
 
-	limiter := ratelimit.NewLimiter(env.redis, ratelimit.Config{APIRPM: 2}, logger)
+	limiter := ratelimit.NewLimiter(env.redis, ratelimit.Config{
+		APIRPM:      2,
+		LocationRPM: 3,
+	}, logger)
 	srv.API.UseMiddleware(limiter.HumaMiddleware(srv.API, env.authSvc))
 
 	type okOut struct {
@@ -142,15 +148,20 @@ func TestRateLimiter_HumaMiddleware_PerActorIsolationHeadersAndExemptions(t *tes
 			OK bool `json:"ok"`
 		}
 	}
-	huma.Register(srv.API, huma.Operation{
-		OperationID: "test-ping",
-		Method:      http.MethodGet,
-		Path:        "/api/ping",
-	}, func(_ context.Context, _ *struct{}) (*okOut, error) {
-		out := &okOut{}
-		out.Body.OK = true
-		return out, nil
-	})
+	registerOK := func(id, method, path string) {
+		huma.Register(srv.API, huma.Operation{
+			OperationID: id,
+			Method:      method,
+			Path:        path,
+		}, func(_ context.Context, _ *struct{}) (*okOut, error) {
+			out := &okOut{}
+			out.Body.OK = true
+			return out, nil
+		})
+	}
+	registerOK("test-orders", http.MethodGet, "/api/orders")
+	registerOK("test-location", http.MethodPost, "/api/riders/{id}/location")
+	registerOK("test-webhook", http.MethodPost, "/api/payments/webhook")
 
 	actorA := uuid.New()
 	actorB := uuid.New()
@@ -169,13 +180,13 @@ func TestRateLimiter_HumaMiddleware_PerActorIsolationHeadersAndExemptions(t *tes
 		return rec
 	}
 
-	require.Equal(t, http.StatusOK, doReq(http.MethodGet, "/api/ping", tokenA).Code)
-	rec2 := doReq(http.MethodGet, "/api/ping", tokenA)
+	require.Equal(t, http.StatusOK, doReq(http.MethodGet, "/api/orders", tokenA).Code)
+	rec2 := doReq(http.MethodGet, "/api/orders", tokenA)
 	require.Equal(t, http.StatusOK, rec2.Code)
 	require.Equal(t, "2", rec2.Header().Get("X-RateLimit-Limit"))
 	require.Equal(t, "0", rec2.Header().Get("X-RateLimit-Remaining"))
 
-	rec3 := doReq(http.MethodGet, "/api/ping", tokenA)
+	rec3 := doReq(http.MethodGet, "/api/orders", tokenA)
 	require.Equal(t, http.StatusTooManyRequests, rec3.Code)
 	retryAfter, convErr := strconv.Atoi(rec3.Header().Get("Retry-After"))
 	require.NoError(t, convErr)
@@ -192,9 +203,16 @@ func TestRateLimiter_HumaMiddleware_PerActorIsolationHeadersAndExemptions(t *tes
 	require.NoError(t, json.Unmarshal(rec3.Body.Bytes(), &errBody))
 	require.Equal(t, string(domain.ErrCodeRateLimited), errBody.Error.Code)
 
-	require.Equal(t, http.StatusOK, doReq(http.MethodGet, "/api/ping", tokenB).Code)
+	require.Equal(t, http.StatusOK, doReq(http.MethodGet, "/api/orders", tokenB).Code)
+
+	locPath := "/api/riders/" + actorA.String() + "/location"
+	require.Equal(t, http.StatusOK, doReq(http.MethodPost, locPath, tokenA).Code)
+	require.Equal(t, http.StatusOK, doReq(http.MethodPost, locPath, tokenA).Code)
+	require.Equal(t, http.StatusOK, doReq(http.MethodPost, locPath, tokenA).Code)
+	require.Equal(t, http.StatusTooManyRequests, doReq(http.MethodPost, locPath, tokenA).Code)
 
 	for range 5 {
+		require.Equal(t, http.StatusOK, doReq(http.MethodPost, "/api/payments/webhook", tokenA).Code)
 		require.Equal(t, http.StatusOK, doReq(http.MethodGet, "/healthz", tokenA).Code)
 	}
 }
@@ -216,8 +234,9 @@ func TestRateLimiter_FailOpenOnRedisError(t *testing.T) {
 	require.NoError(t, err)
 
 	srv := httpapi.NewServer(httpapi.Deps{
-		Logger: logger,
-		Auth:   authSvc,
+		Logger:  logger,
+		Auth:    authSvc,
+		Metrics: telemetry.NewMetrics(),
 	})
 	limiter := ratelimit.NewLimiter(badRedis, ratelimit.Config{APIRPM: 1}, logger)
 	srv.API.UseMiddleware(limiter.HumaMiddleware(srv.API, authSvc))
@@ -230,7 +249,7 @@ func TestRateLimiter_FailOpenOnRedisError(t *testing.T) {
 	huma.Register(srv.API, huma.Operation{
 		OperationID: "failopen-test",
 		Method:      http.MethodGet,
-		Path:        "/api/ping",
+		Path:        "/api/orders",
 	}, func(_ context.Context, _ *struct{}) (*okOut, error) {
 		out := &okOut{}
 		out.Body.OK = true
@@ -240,7 +259,7 @@ func TestRateLimiter_FailOpenOnRedisError(t *testing.T) {
 	token, err := authSvc.IssueToken(uuid.New(), domain.RoleCustomer, time.Hour)
 	require.NoError(t, err)
 
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/ping", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/orders", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
 	srv.Router.ServeHTTP(rec, req)

@@ -19,11 +19,13 @@ import (
 )
 
 const (
-	GroupAPI = "api"
+	GroupAPI      = "api"
+	GroupLocation = "location"
 
-	defaultAPIRPM  = 600
-	defaultWindow  = time.Minute
-	redisOpTimeout = 250 * time.Millisecond
+	defaultAPIRPM      = 600
+	defaultLocationRPM = 60
+	defaultWindow      = time.Minute
+	redisOpTimeout     = 250 * time.Millisecond
 )
 
 var slidingWindowScript = redis.NewScript(`
@@ -62,8 +64,9 @@ return {0, 0, retry_sec, reset_sec}
 `)
 
 type Config struct {
-	APIRPM int
-	Window time.Duration
+	APIRPM      int
+	LocationRPM int
+	Window      time.Duration
 }
 
 type Result struct {
@@ -84,6 +87,9 @@ type Limiter struct {
 func NewLimiter(rdb *redis.Client, cfg Config, logger *slog.Logger) *Limiter {
 	if cfg.APIRPM <= 0 {
 		cfg.APIRPM = defaultAPIRPM
+	}
+	if cfg.LocationRPM <= 0 {
+		cfg.LocationRPM = defaultLocationRPM
 	}
 	if cfg.Window <= 0 {
 		cfg.Window = defaultWindow
@@ -176,7 +182,8 @@ func (m *humaRateLimitMiddleware) Handle(hctx huma.Context, next func(huma.Conte
 
 	hctx = huma.WithContext(hctx, auth.WithClaims(hctx.Context(), claims))
 	reqCtx := hctx.Context()
-	res, err := m.limiter.Allow(reqCtx, claims.ActorID.String(), GroupAPI, m.limiter.cfg.APIRPM)
+	group, limit := m.limiter.classifyRoute(path)
+	res, err := m.limiter.Allow(reqCtx, claims.ActorID.String(), group, limit)
 	if err != nil {
 		if m.limiter.logger != nil {
 			m.limiter.logger.WarnContext(reqCtx, "rate limiter failed open", slog.String("error", err.Error()))
@@ -195,6 +202,13 @@ func (m *humaRateLimitMiddleware) Handle(hctx huma.Context, next func(huma.Conte
 	next(hctx)
 }
 
+func (l *Limiter) classifyRoute(path string) (string, int) {
+	if strings.HasPrefix(path, "/api/riders/") && strings.HasSuffix(path, "/location") {
+		return GroupLocation, l.cfg.LocationRPM
+	}
+	return GroupAPI, l.cfg.APIRPM
+}
+
 func isExemptPath(path string) bool {
 	switch path {
 	case "/", "/healthz", "/readyz", "/docs", "/openapi.yaml", "/openapi.json", "/api/payments/webhook":
@@ -209,6 +223,9 @@ func extractClaims(ctx huma.Context, authSvc *auth.Service) (auth.Claims, bool) 
 		return auth.Claims{}, false
 	}
 	token := parseBearerToken(ctx.Header("Authorization"))
+	if token == "" && strings.HasSuffix(ctx.URL().Path, "/track") {
+		token = strings.TrimSpace(ctx.Query("token"))
+	}
 	if token == "" {
 		return auth.Claims{}, false
 	}
