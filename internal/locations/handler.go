@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -19,8 +21,9 @@ import (
 )
 
 const (
-	unixMillisThreshold  = 1_000_000_000_000
-	maxLocationBodyBytes = 64 << 10
+	unixMillisThreshold    = 1_000_000_000_000
+	maxLocationBodyBytes   = 64 << 10
+	maxFutureTimestampSkew = 60 * time.Second
 )
 
 type Handler struct {
@@ -59,6 +62,9 @@ func (h *Handler) Register(api huma.API) {
 		Tags:         []string{"Locations"},
 		MaxBodyBytes: maxLocationBodyBytes,
 	}, h.handleUpdateLocation)
+	if pathItem := api.OpenAPI().Paths["/api/riders/{id}/location"]; pathItem != nil && pathItem.Post != nil {
+		pathItem.Post.RequestBody = updateLocationRequestBody()
+	}
 }
 
 func (h *Handler) handleUpdateLocation(ctx context.Context, input *UpdateLocationInput) (*UpdateLocationOutput, error) {
@@ -116,13 +122,19 @@ func parseLocationPayload(raw []byte) (domain.Coords, bool, int64, error) {
 	if err := dec.Decode(&payload); err != nil {
 		return domain.Coords{}, false, 0, domain.NewAppError(http.StatusBadRequest, domain.ErrCodeBadRequest, "invalid location JSON body")
 	}
-	if payload.Lat == nil || payload.Lng == nil || !domain.ValidCoords(*payload.Lat, *payload.Lng) {
-		return domain.Coords{}, false, 0, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "valid lat and lng are required")
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return domain.Coords{}, false, 0, domain.NewAppError(http.StatusBadRequest, domain.ErrCodeBadRequest, "unexpected trailing JSON data")
+	}
+	if payload.Lat == nil || payload.Lng == nil || !validGeoCoords(*payload.Lat, *payload.Lng) {
+		return domain.Coords{}, false, 0, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "valid lat (-85.05112878..85.05112878) and lng (-180..180) are required")
 	}
 
 	hasTS, tsMillis, err := parseFlexibleTimestamp(payload.Timestamp)
 	if err != nil {
 		return domain.Coords{}, false, 0, err
+	}
+	if hasTS && tsMillis > time.Now().Add(maxFutureTimestampSkew).UnixMilli() {
+		return domain.Coords{}, false, 0, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "timestamp cannot be more than 60s in the future")
 	}
 	return domain.Coords{Lat: *payload.Lat, Lng: *payload.Lng}, hasTS, tsMillis, nil
 }
@@ -182,4 +194,23 @@ func normalizeUnixToMillis(v float64) int64 {
 		return int64(math.Round(v * 1000.0))
 	}
 	return int64(math.Round(v))
+}
+
+func updateLocationRequestBody() *huma.RequestBody {
+	return &huma.RequestBody{
+		Required: true,
+		Content: map[string]*huma.MediaType{
+			"application/json": {
+				Schema: &huma.Schema{
+					Type: huma.TypeObject,
+					Properties: map[string]*huma.Schema{
+						"lat":       {Type: huma.TypeNumber},
+						"lng":       {Type: huma.TypeNumber},
+						"timestamp": {Description: "Optional unix seconds, unix ms, or RFC3339 string"},
+					},
+					Required: []string{"lat", "lng"},
+				},
+			},
+		},
+	}
 }
