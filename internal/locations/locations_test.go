@@ -191,3 +191,79 @@ func TestFlexibleTimestampOutOfOrderDropAndLocationTick(t *testing.T) {
 
 	assert.Zero(t, pprof.Lookup("goroutineleak").Count())
 }
+
+func TestChunkedStalePruneRemovesSeenGeoAndClientTS(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	env := setupLocationsTestEnv(t)
+
+	ctx := t.Context()
+	// Seed 520 stale riders (> 500 chunk size) backdated > 60s ago + 1 fresh rider.
+	staleTime := float64(time.Now().Unix() - 120)
+	pipe := env.redis.Pipeline()
+	for range 520 {
+		id := uuid.NewString()
+		pipe.GeoAdd(ctx, domain.RedisKeyRidersGeo, &redis.GeoLocation{
+			Name:      id,
+			Longitude: 77.5946,
+			Latitude:  12.9716,
+		})
+		pipe.ZAdd(ctx, domain.RedisKeyRidersSeen, redis.Z{Score: staleTime, Member: id})
+		pipe.HSet(ctx, domain.RedisKeyRidersClientTS, id, 1766500000000)
+	}
+	_, err := pipe.Exec(ctx)
+	require.NoError(t, err)
+
+	// Add 1 fresh online rider via HTTP.
+	rec := env.postLoc(t, `{"lat":12.9716,"lng":77.5946}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	// FindNearbyOnline must prune all 520 stale riders in chunks and return only the 1 fresh rider.
+	nearby, err := env.svc.FindNearbyOnline(ctx, 12.9716, 77.5946, 5.0)
+	require.NoError(t, err)
+	require.Len(t, nearby, 1)
+	assert.Equal(t, env.riderID, nearby[0].RiderID)
+
+	// Verify stale riders were removed from riders:seen, riders:geo, AND riders:client_ts.
+	seenCount, err := env.redis.ZCard(ctx, domain.RedisKeyRidersSeen).Result()
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), seenCount)
+
+	geoCount, err := env.redis.ZCard(ctx, domain.RedisKeyRidersGeo).Result()
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), geoCount)
+
+	clientTSCount, err := env.redis.HLen(ctx, domain.RedisKeyRidersClientTS).Result()
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), clientTSCount)
+
+	assert.Zero(t, pprof.Lookup("goroutineleak").Count())
+}
+
+func assertLocErrCode(t *testing.T, body []byte, wantCode domain.ErrorCode) {
+	t.Helper()
+	var env struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(body, &env), "response body must be JSON error envelope: %s", string(body))
+	assert.Equal(t, string(wantCode), env.Error.Code)
+}
+
+func TestRejectsTrailingJSONInLocationPayload(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	env := setupLocationsTestEnv(t)
+
+	rec := env.postLoc(t, `{"lat":12.9716,"lng":77.5946} {"extra":true}`)
+	assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assertLocErrCode(t, rec.Body.Bytes(), domain.ErrCodeBadRequest)
+
+	riderKey := env.riderID.String()
+	_, seenErr := env.redis.ZScore(t.Context(), domain.RedisKeyRidersSeen, riderKey).Result()
+	require.ErrorIs(t, seenErr, redis.Nil)
+	_, geoErr := env.redis.ZScore(t.Context(), domain.RedisKeyRidersGeo, riderKey).Result()
+	require.ErrorIs(t, geoErr, redis.Nil)
+	exists, tsErr := env.redis.HExists(t.Context(), domain.RedisKeyRidersClientTS, riderKey).Result()
+	require.NoError(t, tsErr)
+	assert.False(t, exists)
+}
