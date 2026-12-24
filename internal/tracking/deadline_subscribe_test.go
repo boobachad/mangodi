@@ -3,6 +3,8 @@ package tracking_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -55,6 +57,12 @@ func (w *deadlineRecorderWriter) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
+type failingSubscriber struct{ err error }
+
+func (f failingSubscriber) Subscribe(_ context.Context, _ string) (tracking.Subscription, error) {
+	return nil, f.err
+}
+
 type trackedSub struct {
 	ch     chan string
 	closed atomic.Bool
@@ -70,6 +78,26 @@ type staticSubProvider struct{ sub tracking.Subscription }
 
 func (p staticSubProvider) Subscribe(_ context.Context, _ string) (tracking.Subscription, error) {
 	return p.sub, nil
+}
+
+type failSecondLoadStore struct {
+	snap  tracking.OrderSnapshot
+	calls atomic.Int32
+}
+
+func (m *failSecondLoadStore) LoadOrderSnapshot(_ context.Context, _ uuid.UUID) (tracking.OrderSnapshot, error) {
+	if m.calls.Add(1) == 1 {
+		return m.snap, nil
+	}
+	return tracking.OrderSnapshot{}, errors.New("db reload failed")
+}
+
+func (m *failSecondLoadStore) EventExists(_ context.Context, _ uuid.UUID, _ int) (bool, error) {
+	return false, nil
+}
+
+func (m *failSecondLoadStore) ListMissedEvents(_ context.Context, _ uuid.UUID, _ int) ([]tracking.StoredEvent, error) {
+	return nil, nil
 }
 
 func TestSSEWriteDeadlineSetAndClearedPerWrite(t *testing.T) {
@@ -171,4 +199,100 @@ func TestSSEWriteDeadlineSetAndClearedPerWrite(t *testing.T) {
 	})
 
 	assert.Zero(t, pprof.Lookup("goroutineleak").Count())
+}
+
+func TestSSESubscribeFailureReturns503NoStore(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+
+	authSvc, err := auth.NewService("subfail-secret-32-bytes-minimum!!!")
+	require.NoError(t, err)
+	metrics := telemetry.NewMetrics()
+	logger := telemetry.NewLogger(&bytes.Buffer{})
+	srv := httpapi.NewServer(httpapi.Deps{Logger: logger, Auth: authSvc, Metrics: metrics})
+
+	custID := uuid.New()
+	orderID := uuid.New()
+	tok, err := authSvc.IssueToken(custID, domain.RoleCustomer, time.Hour)
+	require.NoError(t, err)
+
+	h := tracking.NewHandler(tracking.Deps{
+		Store: memOrderStore{snap: tracking.OrderSnapshot{
+			ID:           orderID,
+			CustomerID:   custID,
+			RestaurantID: uuid.New(),
+			Status:       domain.OrderStatusReady,
+			EventSeq:     2,
+			RestCoords:   domain.Coords{Lat: 12.9716, Lng: 77.5946},
+			Dropoff:      domain.Coords{Lat: 12.9800, Lng: 77.6000},
+			CreatedAt:    time.Now(),
+		}},
+		Subscriber: failingSubscriber{err: errors.New("redis down")},
+		Auth:       authSvc,
+		Metrics:    metrics,
+		Logger:     logger,
+	})
+	h.Register(srv.API)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		"/api/orders/"+orderID.String()+"/track?token="+tok, nil)
+	srv.Router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+	var env struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &env))
+	assert.Equal(t, string(domain.ErrCodeServiceUnavailable), env.Error.Code)
+	assert.Equal(t, int64(0), metrics.ActiveSSEStreams.Load())
+}
+
+func TestSSEPostSubscribeSnapshotErrorAbortsStream(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+
+	authSvc, err := auth.NewService("reload-secret-32-bytes-minimum!!!!")
+	require.NoError(t, err)
+	metrics := telemetry.NewMetrics()
+	var logBuf bytes.Buffer
+	logger := telemetry.NewLogger(&logBuf)
+	srv := httpapi.NewServer(httpapi.Deps{Logger: logger, Auth: authSvc, Metrics: metrics})
+
+	custID := uuid.New()
+	orderID := uuid.New()
+	tok, err := authSvc.IssueToken(custID, domain.RoleCustomer, time.Hour)
+	require.NoError(t, err)
+
+	sub := &trackedSub{ch: make(chan string, 4)}
+	store := &failSecondLoadStore{snap: tracking.OrderSnapshot{
+		ID:           orderID,
+		CustomerID:   custID,
+		RestaurantID: uuid.New(),
+		Status:       domain.OrderStatusReady,
+		EventSeq:     2,
+		RestCoords:   domain.Coords{Lat: 12.9716, Lng: 77.5946},
+		Dropoff:      domain.Coords{Lat: 12.9800, Lng: 77.6000},
+		CreatedAt:    time.Now(),
+	}}
+
+	h := tracking.NewHandler(tracking.Deps{
+		Store:      store,
+		Subscriber: staticSubProvider{sub: sub},
+		Auth:       authSvc,
+		Metrics:    metrics,
+		Logger:     logger,
+	})
+	h.Register(srv.API)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		"/api/orders/"+orderID.String()+"/track?token="+tok, nil)
+	srv.Router.ServeHTTP(rec, req)
+
+	assert.Empty(t, rec.Body.String(), "must emit zero SSE frames on post-subscribe reload error")
+	assert.True(t, sub.closed.Load(), "subscription must be closed on abort")
+	assert.Equal(t, int64(0), metrics.ActiveSSEStreams.Load())
+	assert.Contains(t, logBuf.String(), "sse post-subscribe snapshot reload failed")
 }
