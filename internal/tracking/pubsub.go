@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 
@@ -47,9 +49,12 @@ func NewRedisSubscriber(redisClient *redis.Client) *RedisSubscriber {
 }
 
 type redisSubscription struct {
-	ps   *redis.PubSub
-	ch   chan string
-	done chan struct{}
+	ps        *redis.PubSub
+	ch        chan string
+	done      chan struct{}
+	closeOnce sync.Once
+	closeErr  error
+	wg        sync.WaitGroup
 }
 
 func (s *RedisSubscriber) Subscribe(ctx context.Context, channel string) (Subscription, error) {
@@ -65,9 +70,13 @@ func (s *RedisSubscriber) Subscribe(ctx context.Context, channel string) (Subscr
 		done: make(chan struct{}),
 	}
 
-	go func() {
+	sub.wg.Go(func() {
 		defer close(sub.ch)
-		msgCh := ps.Channel()
+		msgCh := ps.Channel(
+			redis.WithChannelSize(64),
+			redis.WithChannelHealthCheckInterval(10*time.Second),
+			redis.WithChannelSendTimeout(5*time.Second),
+		)
 		for {
 			select {
 			case <-sub.done:
@@ -83,7 +92,7 @@ func (s *RedisSubscriber) Subscribe(ctx context.Context, channel string) (Subscr
 				}
 			}
 		}
-	}()
+	})
 
 	return sub, nil
 }
@@ -93,6 +102,10 @@ func (r *redisSubscription) Channel() <-chan string {
 }
 
 func (r *redisSubscription) Close() error {
-	close(r.done)
-	return r.ps.Close()
+	r.closeOnce.Do(func() {
+		close(r.done)
+		r.closeErr = r.ps.Close()
+	})
+	r.wg.Wait()
+	return r.closeErr
 }

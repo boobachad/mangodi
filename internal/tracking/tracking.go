@@ -147,7 +147,9 @@ func (h *Handler) preStreamMiddleware(ctx huma.Context, next func(huma.Context))
 		return
 	}
 
-	sub, err := h.deps.Subscriber.Subscribe(r.Context(), domain.OrderTrackChannel(snap.ID))
+	subCtx, stopSub := withShutdownCancel(r.Context(), h.deps.ShutdownCtx)
+	sub, err := h.deps.Subscriber.Subscribe(subCtx, domain.OrderTrackChannel(snap.ID))
+	stopSub()
 	if err != nil {
 		if h.deps.Logger != nil {
 			h.deps.Logger.WarnContext(r.Context(), "sse subscribe failed",
@@ -247,8 +249,16 @@ func (h *Handler) handleTrackStream(ctx context.Context, input *TrackInput, send
 
 func (h *Handler) sendInitialFrames(ctx context.Context, snap OrderSnapshot, lastEventIDRaw string, send sse.Sender) (streamState, bool, bool) {
 	// Reload snapshot after subscribe so no state_event is lost in the gap.
-	fresh, err := h.store.LoadOrderSnapshot(ctx, snap.ID)
+	loadCtx, stopLoad := withShutdownCancel(ctx, h.deps.ShutdownCtx)
+	fresh, err := h.store.LoadOrderSnapshot(loadCtx, snap.ID)
+	stopLoad()
 	if err != nil {
+		if h.deps.Logger != nil {
+			h.deps.Logger.WarnContext(ctx, "sse post-subscribe snapshot reload failed",
+				slog.String("order_id", snap.ID.String()),
+				slog.String("error", err.Error()),
+			)
+		}
 		return streamState{}, false, false
 	}
 	snap = fresh
@@ -356,17 +366,32 @@ type staleLocationTimer struct {
 }
 
 func (t *staleLocationTimer) arm(d time.Duration) {
-	t.disarm()
-	t.timer = time.NewTimer(d)
+	if t.timer == nil {
+		t.timer = time.NewTimer(d)
+	} else {
+		t.timer.Stop()
+		t.timer.Reset(d)
+	}
 	t.ch = t.timer.C
 }
 
 func (t *staleLocationTimer) disarm() {
 	if t.timer != nil {
 		t.timer.Stop()
-		t.timer = nil
 	}
 	t.ch = nil
+}
+
+func withShutdownCancel(ctx, shutdownCtx context.Context) (context.Context, func()) {
+	if shutdownCtx == nil {
+		return ctx, func() {}
+	}
+	cancelCtx, cancel := context.WithCancel(ctx)
+	stopAfter := context.AfterFunc(shutdownCtx, cancel)
+	return cancelCtx, func() {
+		stopAfter()
+		cancel()
+	}
 }
 
 func (t *staleLocationTimer) armIfActive(state streamState, d time.Duration) {
@@ -437,6 +462,12 @@ func (h *Handler) handleStaleLocationTick(ctx context.Context, state *streamStat
 func (h *Handler) handlePubSubMessage(payload string, state *streamState, stale *staleLocationTimer, send sse.Sender) bool {
 	var ev domain.TrackEvent
 	if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+		if h.deps.Logger != nil {
+			h.deps.Logger.Warn("dropping malformed pubsub track event",
+				slog.String("order_id", state.snap.ID.String()),
+				slog.String("error", err.Error()),
+			)
+		}
 		return true
 	}
 	if !isActiveTrackingStatus(ev.Status) {
