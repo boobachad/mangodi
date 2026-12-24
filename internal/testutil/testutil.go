@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
 	"github.com/boobachad/mangodi/internal/db"
@@ -77,4 +78,9 @@ func ResetDB(t *testing.T, ctx context.Context, pools *db.Pools) {
 		_, err = pools.API.Exec(ctx, `TRUNCATE river_job RESTART IDENTITY CASCADE`)
 		require.NoError(t, err)
 	}
+}
+
+func ResetRedis(t *testing.T, ctx context.Context, rdb *redis.Client) {
+	t.Helper()
+	require.NoError(t, rdb.FlushDB(ctx).Err())
 }
