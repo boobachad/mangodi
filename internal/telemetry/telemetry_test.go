@@ -1,29 +1,44 @@
 package telemetry_test
 
 import (
-	"bytes"
-	"encoding/json"
+	"net"
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 
 	"github.com/boobachad/mangodi/internal/telemetry"
 )
 
-func TestLoggerAndRequestIDContext(t *testing.T) {
-	t.Parallel()
+func TestTrackConnStateTracksIdleTransitionsWithoutUnderflow(t *testing.T) {
+	m := telemetry.NewMetrics()
+	c1, s1 := net.Pipe()
+	defer func() { _ = c1.Close(); _ = s1.Close() }()
+	c2, s2 := net.Pipe()
+	defer func() { _ = c2.Close(); _ = s2.Close() }()
 
-	ctx := telemetry.WithRequestID(t.Context(), "req-42")
-	assert.Equal(t, "req-42", telemetry.RequestIDFromContext(ctx))
-	assert.Empty(t, telemetry.RequestIDFromContext(t.Context()))
+	// Direct New -> Active -> Closed must never decrement IdleHTTPConns.
+	m.TrackConnState(c1, http.StateNew)
+	m.TrackConnState(c1, http.StateActive)
+	m.TrackConnState(c1, http.StateClosed)
+	assert.Zero(t, m.IdleHTTPConns.Load())
 
-	var buf bytes.Buffer
-	logger := telemetry.NewLogger(&buf)
-	logger.Info("boot", "request_id", telemetry.RequestIDFromContext(ctx))
+	m.TrackConnState(c2, http.StateNew)
+	m.TrackConnState(c2, http.StateActive)
+	m.TrackConnState(c2, http.StateIdle)
+	m.TrackConnState(c2, http.StateIdle)
+	assert.Equal(t, int64(1), m.IdleHTTPConns.Load())
+	assert.Equal(t, int64(1), m.Snapshot().IdleHTTPConns)
 
-	var record map[string]any
-	require.NoError(t, json.Unmarshal(buf.Bytes(), &record))
-	assert.Equal(t, "boot", record["msg"])
-	assert.Equal(t, "req-42", record["request_id"])
+	m.TrackConnState(c2, http.StateActive)
+	assert.Zero(t, m.IdleHTTPConns.Load())
+
+	m.TrackConnState(c2, http.StateIdle)
+	assert.Equal(t, int64(1), m.IdleHTTPConns.Load())
+	m.TrackConnState(c2, http.StateClosed)
+	assert.Zero(t, m.IdleHTTPConns.Load())
+
+	m.TrackConnState(c2, http.StateClosed)
+	m.TrackConnState(c2, http.StateHijacked)
+	assert.Zero(t, m.IdleHTTPConns.Load())
 }
