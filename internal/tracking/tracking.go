@@ -2,6 +2,7 @@ package tracking
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -85,6 +86,12 @@ type StateEventFrame FrameBody
 type LocationTickFrame FrameBody
 
 type ctxKeySnapshot struct{}
+
+type streamState struct {
+	snap        OrderSnapshot
+	lastSentSeq int
+	hasLiveLoc  bool
+}
 
 func (h *Handler) Register(api huma.API) {
 	sse.Register(api, huma.Operation{
@@ -182,14 +189,25 @@ func (h *Handler) handleTrackStream(ctx context.Context, _ *TrackInput, send sse
 		return
 	}
 
-	h.sendInitialFrames(ctx, snap, send)
+	sub, err := h.deps.Subscriber.Subscribe(ctx, domain.OrderTrackChannel(snap.ID))
+	if err != nil {
+		return
+	}
+	defer func() { _ = sub.Close() }()
+
+	state, ok := h.sendInitialFrames(ctx, snap, send)
+	if !ok {
+		return
+	}
+
+	h.streamLoop(ctx, sub, state, send)
 }
 
-func (h *Handler) sendInitialFrames(ctx context.Context, snap OrderSnapshot, send sse.Sender) {
+func (h *Handler) sendInitialFrames(ctx context.Context, snap OrderSnapshot, send sse.Sender) (streamState, bool) {
 	// Reload snapshot after subscribe so no state_event is lost in the gap.
 	fresh, err := h.store.LoadOrderSnapshot(ctx, snap.ID)
 	if err != nil {
-		return
+		return streamState{}, false
 	}
 	snap = fresh
 
@@ -210,7 +228,90 @@ func (h *Handler) sendInitialFrames(ctx context.Context, snap OrderSnapshot, sen
 		IDString: strconv.Itoa(snap.EventSeq),
 		Data:     frame,
 	}); err != nil {
-		return
+		return streamState{}, false
+	}
+	return streamState{snap: snap, lastSentSeq: snap.EventSeq, hasLiveLoc: riderLoc != nil}, true
+}
+
+func (h *Handler) streamLoop(ctx context.Context, sub Subscription, state streamState, send sse.Sender) {
+	heartbeat := time.NewTimer(h.deps.HeartbeatInterval)
+	defer heartbeat.Stop()
+
+	msgCh := sub.Channel()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-h.deps.ShutdownCtx.Done():
+			return
+		case <-heartbeat.C:
+			if err := send.Comment("ping"); err != nil {
+				return
+			}
+			heartbeat.Reset(h.deps.HeartbeatInterval)
+		case payload, ok := <-msgCh:
+			if !ok {
+				return
+			}
+			if !h.handlePubSubMessage(payload, &state, send) {
+				return
+			}
+		}
+	}
+}
+
+func (h *Handler) handlePubSubMessage(payload string, state *streamState, send sse.Sender) bool {
+	var ev domain.TrackEvent
+	if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+		return true
+	}
+	if !isActiveTrackingStatus(ev.Status) {
+		ev.RiderLocation = nil
+	}
+	if ev.Kind == domain.TrackEventKindStateEvent && ev.OrderSeq <= state.lastSentSeq {
+		return true
+	}
+	nextSeq, sendErr := dispatchSSEEvent(ev, state.lastSentSeq, send)
+	if sendErr != nil {
+		return false
+	}
+	state.lastSentSeq = nextSeq
+	state.snap.Status = ev.Status
+	return true
+}
+
+func dispatchSSEEvent(ev domain.TrackEvent, lastSentSeq int, send sse.Sender) (int, error) {
+	switch ev.Kind {
+	case domain.TrackEventKindStateEvent:
+		if ev.OrderSeq <= lastSentSeq {
+			return lastSentSeq, nil
+		}
+		frame := StateEventFrame(ev)
+		if err := send(sse.Message{
+			IDString: strconv.Itoa(ev.OrderSeq),
+			Data:     frame,
+		}); err != nil {
+			return lastSentSeq, err
+		}
+		return ev.OrderSeq, nil
+	case domain.TrackEventKindLocationTick:
+		// Never dedup location_tick by order_seq and never emit an SSE id: field.
+		frame := LocationTickFrame(ev)
+		if err := send(sse.Message{Data: frame}); err != nil {
+			return lastSentSeq, err
+		}
+		return lastSentSeq, nil
+	case domain.TrackEventKindSnapshot:
+		frame := SnapshotFrame(ev)
+		if err := send(sse.Message{
+			IDString: strconv.Itoa(ev.OrderSeq),
+			Data:     frame,
+		}); err != nil {
+			return lastSentSeq, err
+		}
+		return max(lastSentSeq, ev.OrderSeq), nil
+	default:
+		return lastSentSeq, nil
 	}
 }
 
