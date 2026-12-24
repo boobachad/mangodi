@@ -79,5 +79,7 @@ func (p PaymentStatus) Valid() bool {
 type TrackEventKind string
 
 const (
-	TrackEventKindStateEvent TrackEventKind = "state_event"
+	TrackEventKindSnapshot     TrackEventKind = "snapshot"
+	TrackEventKindStateEvent   TrackEventKind = "state_event"
+	TrackEventKindLocationTick TrackEventKind = "location_tick"
 )

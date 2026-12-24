@@ -7,6 +7,17 @@ import (
 	"github.com/google/uuid"
 )
 
+const (
+	RedisKeyRidersGeo            = "riders:geo"
+	RedisKeyRidersSeen           = "riders:seen"
+	RedisKeyRidersClientTS       = "riders:client_ts"
+	RedisChannelOrderTrackPrefix = "order:track:"
+)
+
+func OrderTrackChannel(orderID uuid.UUID) string {
+	return RedisChannelOrderTrackPrefix + orderID.String()
+}
+
 type TrackEvent struct {
 	Kind          TrackEventKind `json:"kind"`
 	OrderSeq      int            `json:"order_seq"`
