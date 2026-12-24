@@ -2,8 +2,10 @@ package locations
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -11,6 +13,12 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/boobachad/mangodi/internal/domain"
+)
+
+const (
+	onlineCutoffSeconds  = 60
+	pruneBatchSize       = 500
+	maxNearbyRidersCount = 1000
 )
 
 const (
@@ -222,4 +230,111 @@ func (s *Service) publishActiveOrderTicks(ctx context.Context, riderID uuid.UUID
 			)
 		}
 	}
+}
+
+func (s *Service) PruneStaleRiders(ctx context.Context) (int64, error) {
+	keys := []string{
+		domain.RedisKeyRidersSeen,
+		domain.RedisKeyRidersGeo,
+		domain.RedisKeyRidersClientTS,
+	}
+	var totalPruned int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return totalPruned, err
+		}
+		pruned, err := s.pruneScript.Run(ctx, s.redis, keys, onlineCutoffSeconds, pruneBatchSize).Int64()
+		if err != nil {
+			return totalPruned, fmt.Errorf("prune stale riders lua: %w", err)
+		}
+		totalPruned += pruned
+		if pruned < pruneBatchSize {
+			return totalPruned, nil
+		}
+	}
+}
+
+func (s *Service) FindNearbyOnline(ctx context.Context, lat, lng, radiusKM float64) ([]domain.NearbyRider, error) {
+	if _, err := s.PruneStaleRiders(ctx); err != nil {
+		return nil, err
+	}
+	return s.FindNearbyOnlineNoPrune(ctx, lat, lng, radiusKM)
+}
+
+func (s *Service) FindNearbyOnlineNoPrune(ctx context.Context, lat, lng, radiusKM float64) ([]domain.NearbyRider, error) {
+	q := &redis.GeoSearchLocationQuery{
+		WithDist:  true,
+		WithCoord: true,
+	}
+	q.Longitude = lng
+	q.Latitude = lat
+	q.Radius = radiusKM
+	q.RadiusUnit = "km"
+	q.Sort = "ASC"
+	q.Count = maxNearbyRidersCount
+	locs, err := s.redis.GeoSearchLocation(ctx, domain.RedisKeyRidersGeo, q).Result()
+	if err != nil {
+		return nil, fmt.Errorf("geosearch riders: %w", err)
+	}
+
+	out := make([]domain.NearbyRider, 0, len(locs))
+	for _, loc := range locs {
+		id, parseErr := uuid.Parse(loc.Name)
+		if parseErr != nil {
+			continue
+		}
+		out = append(out, domain.NearbyRider{
+			RiderID:    id,
+			DistanceKM: loc.Dist,
+			Coords:     &domain.Coords{Lat: loc.Latitude, Lng: loc.Longitude},
+		})
+	}
+	return out, nil
+}
+
+func (s *Service) IsRiderOnline(ctx context.Context, riderID uuid.UUID) (bool, error) {
+	res, err := s.onlineScript.Run(ctx, s.redis,
+		[]string{domain.RedisKeyRidersSeen},
+		riderID.String(),
+		onlineCutoffSeconds,
+	).Int()
+	if err != nil {
+		return false, domain.WrapAppError(http.StatusServiceUnavailable, domain.ErrCodeServiceUnavailable, "location store unavailable", err)
+	}
+	return res == 1, nil
+}
+
+// Check riders:seen freshness and GEOPOS in one Lua call so stale coords never leak.
+func (s *Service) GetRiderLocation(ctx context.Context, riderID uuid.UUID) (*domain.Coords, error) {
+	keys := []string{
+		domain.RedisKeyRidersSeen,
+		domain.RedisKeyRidersGeo,
+	}
+	vals, err := s.freshLocScript.Run(ctx, s.redis, keys, riderID.String(), onlineCutoffSeconds).StringSlice()
+	if err != nil {
+		return nil, domain.WrapAppError(http.StatusServiceUnavailable, domain.ErrCodeServiceUnavailable, "location store unavailable", err)
+	}
+	if len(vals) != 2 {
+		return nil, domain.ErrCodeNotFound
+	}
+	lng, err := strconv.ParseFloat(vals[0], 64)
+	if err != nil {
+		return nil, fmt.Errorf("parse rider lng: %w", err)
+	}
+	lat, err := strconv.ParseFloat(vals[1], 64)
+	if err != nil {
+		return nil, fmt.Errorf("parse rider lat: %w", err)
+	}
+	return &domain.Coords{Lat: lat, Lng: lng}, nil
+}
+
+func (s *Service) CountOnlineRiders(ctx context.Context) (int64, error) {
+	if _, err := s.PruneStaleRiders(ctx); err != nil {
+		return 0, err
+	}
+	count, err := s.redis.ZCard(ctx, domain.RedisKeyRidersSeen).Result()
+	if err != nil {
+		return 0, fmt.Errorf("zcard riders:seen: %w", err)
+	}
+	return count, nil
 }
