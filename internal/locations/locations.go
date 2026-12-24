@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"time"
@@ -19,7 +20,13 @@ const (
 	onlineCutoffSeconds  = 60
 	pruneBatchSize       = 500
 	maxNearbyRidersCount = 1000
+	maxRedisGeoLatitude  = 85.05112878
+	redisOpTimeout       = 300 * time.Millisecond
 )
+
+func validGeoCoords(lat, lng float64) bool {
+	return domain.ValidCoords(lat, lng) && math.Abs(lat) <= maxRedisGeoLatitude
+}
 
 const (
 	ingestLocationLua = `
@@ -36,11 +43,13 @@ if has_ts == 1 then
   if prev and client_ts < tonumber(prev) then
     return 0
   end
-  redis.call('HSET', KEYS[3], rider_id, client_ts)
 end
 
 redis.call('GEOADD', KEYS[1], lng, lat, rider_id)
 redis.call('ZADD', KEYS[2], srv_now, rider_id)
+if has_ts == 1 then
+  redis.call('HSET', KEYS[3], rider_id, client_ts)
+end
 return 1
 `
 
@@ -122,8 +131,8 @@ func (s *Service) IngestLocation(
 	hasClientTS bool,
 	clientTSMillis int64,
 ) (bool, error) {
-	if !domain.ValidCoords(coords.Lat, coords.Lng) {
-		return false, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "valid lat and lng are required")
+	if !validGeoCoords(coords.Lat, coords.Lng) {
+		return false, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "valid lat (-85.05112878..85.05112878) and lng (-180..180) are required")
 	}
 	hasTSFlag := 0
 	if hasClientTS {
@@ -135,7 +144,9 @@ func (s *Service) IngestLocation(
 		domain.RedisKeyRidersSeen,
 		domain.RedisKeyRidersClientTS,
 	}
-	res, err := s.ingestScript.Run(ctx, s.redis, keys,
+	opCtx, cancel := context.WithTimeout(ctx, redisOpTimeout)
+	defer cancel()
+	res, err := s.ingestScript.Run(opCtx, s.redis, keys,
 		riderID.String(),
 		coords.Lng,
 		coords.Lat,
@@ -243,7 +254,9 @@ func (s *Service) PruneStaleRiders(ctx context.Context) (int64, error) {
 		if err := ctx.Err(); err != nil {
 			return totalPruned, err
 		}
-		pruned, err := s.pruneScript.Run(ctx, s.redis, keys, onlineCutoffSeconds, pruneBatchSize).Int64()
+		opCtx, cancel := context.WithTimeout(ctx, redisOpTimeout)
+		pruned, err := s.pruneScript.Run(opCtx, s.redis, keys, onlineCutoffSeconds, pruneBatchSize).Int64()
+		cancel()
 		if err != nil {
 			return totalPruned, fmt.Errorf("prune stale riders lua: %w", err)
 		}
@@ -262,6 +275,9 @@ func (s *Service) FindNearbyOnline(ctx context.Context, lat, lng, radiusKM float
 }
 
 func (s *Service) FindNearbyOnlineNoPrune(ctx context.Context, lat, lng, radiusKM float64) ([]domain.NearbyRider, error) {
+	if !validGeoCoords(lat, lng) {
+		return nil, domain.NewAppError(http.StatusUnprocessableEntity, domain.ErrCodeValidationError, "valid lat (-85.05112878..85.05112878) and lng (-180..180) are required")
+	}
 	q := &redis.GeoSearchLocationQuery{
 		WithDist:  true,
 		WithCoord: true,
@@ -272,7 +288,9 @@ func (s *Service) FindNearbyOnlineNoPrune(ctx context.Context, lat, lng, radiusK
 	q.RadiusUnit = "km"
 	q.Sort = "ASC"
 	q.Count = maxNearbyRidersCount
-	locs, err := s.redis.GeoSearchLocation(ctx, domain.RedisKeyRidersGeo, q).Result()
+	opCtx, cancel := context.WithTimeout(ctx, redisOpTimeout)
+	defer cancel()
+	locs, err := s.redis.GeoSearchLocation(opCtx, domain.RedisKeyRidersGeo, q).Result()
 	if err != nil {
 		return nil, fmt.Errorf("geosearch riders: %w", err)
 	}
@@ -293,7 +311,9 @@ func (s *Service) FindNearbyOnlineNoPrune(ctx context.Context, lat, lng, radiusK
 }
 
 func (s *Service) IsRiderOnline(ctx context.Context, riderID uuid.UUID) (bool, error) {
-	res, err := s.onlineScript.Run(ctx, s.redis,
+	opCtx, cancel := context.WithTimeout(ctx, redisOpTimeout)
+	defer cancel()
+	res, err := s.onlineScript.Run(opCtx, s.redis,
 		[]string{domain.RedisKeyRidersSeen},
 		riderID.String(),
 		onlineCutoffSeconds,
@@ -310,7 +330,9 @@ func (s *Service) GetRiderLocation(ctx context.Context, riderID uuid.UUID) (*dom
 		domain.RedisKeyRidersSeen,
 		domain.RedisKeyRidersGeo,
 	}
-	vals, err := s.freshLocScript.Run(ctx, s.redis, keys, riderID.String(), onlineCutoffSeconds).StringSlice()
+	opCtx, cancel := context.WithTimeout(ctx, redisOpTimeout)
+	defer cancel()
+	vals, err := s.freshLocScript.Run(opCtx, s.redis, keys, riderID.String(), onlineCutoffSeconds).StringSlice()
 	if err != nil {
 		return nil, domain.WrapAppError(http.StatusServiceUnavailable, domain.ErrCodeServiceUnavailable, "location store unavailable", err)
 	}
@@ -332,7 +354,9 @@ func (s *Service) CountOnlineRiders(ctx context.Context) (int64, error) {
 	if _, err := s.PruneStaleRiders(ctx); err != nil {
 		return 0, err
 	}
-	count, err := s.redis.ZCard(ctx, domain.RedisKeyRidersSeen).Result()
+	opCtx, cancel := context.WithTimeout(ctx, redisOpTimeout)
+	defer cancel()
+	count, err := s.redis.ZCard(opCtx, domain.RedisKeyRidersSeen).Result()
 	if err != nil {
 		return 0, fmt.Errorf("zcard riders:seen: %w", err)
 	}
