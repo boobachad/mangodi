@@ -3,6 +3,7 @@ package tracking
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -24,6 +25,7 @@ import (
 const (
 	defaultHeartbeatInterval  = 15 * time.Second
 	defaultStaleRiderInterval = 60 * time.Second
+	defaultSSEWriteTimeout    = 5 * time.Second
 )
 
 type Deps struct {
@@ -86,7 +88,11 @@ type StateEventFrame FrameBody
 
 type LocationTickFrame FrameBody
 
-type ctxKeySnapshot struct{}
+type (
+	ctxKeySnapshot       struct{}
+	ctxKeyRespController struct{}
+	ctxKeySubscription   struct{}
+)
 
 type streamState struct {
 	snap        OrderSnapshot
@@ -141,6 +147,20 @@ func (h *Handler) preStreamMiddleware(ctx huma.Context, next func(huma.Context))
 		return
 	}
 
+	sub, err := h.deps.Subscriber.Subscribe(r.Context(), domain.OrderTrackChannel(snap.ID))
+	if err != nil {
+		if h.deps.Logger != nil {
+			h.deps.Logger.WarnContext(r.Context(), "sse subscribe failed",
+				slog.String("order_id", snap.ID.String()),
+				slog.String("error", err.Error()),
+			)
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		httpapi.WriteError(w, http.StatusServiceUnavailable, domain.ErrCodeServiceUnavailable, "tracking stream temporarily unavailable")
+		return
+	}
+	defer func() { _ = sub.Close() }()
+
 	// Clear write deadline and disable proxy buffering before starting the SSE stream.
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{})
@@ -148,6 +168,8 @@ func (h *Handler) preStreamMiddleware(ctx huma.Context, next func(huma.Context))
 	w.Header().Set("X-Accel-Buffering", "no")
 
 	ctx = huma.WithValue(ctx, ctxKeySnapshot{}, snap)
+	ctx = huma.WithValue(ctx, ctxKeyRespController{}, rc)
+	ctx = huma.WithValue(ctx, ctxKeySubscription{}, sub)
 	next(ctx)
 }
 
@@ -208,11 +230,12 @@ func (h *Handler) handleTrackStream(ctx context.Context, input *TrackInput, send
 		return
 	}
 
-	sub, err := h.deps.Subscriber.Subscribe(ctx, domain.OrderTrackChannel(snap.ID))
-	if err != nil {
+	sub, ok := ctx.Value(ctxKeySubscription{}).(Subscription)
+	if !ok || sub == nil {
 		return
 	}
-	defer func() { _ = sub.Close() }()
+	rc, _ := ctx.Value(ctxKeyRespController{}).(*http.ResponseController)
+	send = withWriteDeadline(rc, defaultSSEWriteTimeout, send)
 
 	state, ok, terminal := h.sendInitialFrames(ctx, snap, input.LastEventID, send)
 	if !ok || terminal {
@@ -534,5 +557,18 @@ func eventTypeToStatus(eventType string, fallback domain.OrderStatus) domain.Ord
 		return domain.OrderStatusCancelled
 	default:
 		return fallback
+	}
+}
+
+func withWriteDeadline(rc *http.ResponseController, d time.Duration, send sse.Sender) sse.Sender {
+	if rc == nil {
+		return send
+	}
+	return func(msg sse.Message) error {
+		if err := rc.SetWriteDeadline(time.Now().Add(d)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return err
+		}
+		defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+		return send(msg)
 	}
 }
