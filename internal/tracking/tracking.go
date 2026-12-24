@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -134,6 +135,12 @@ func (h *Handler) preStreamMiddleware(ctx huma.Context, next func(huma.Context))
 		return
 	}
 
+	// WHATWG SSE §9.2: HTTP 204 tells EventSource clients to stop reconnecting after terminal events.
+	if shouldReturnNoContent(snap, r.Header.Get("Last-Event-ID")) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
 	// Clear write deadline and disable proxy buffering before starting the SSE stream.
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{})
@@ -174,11 +181,23 @@ func canTrackOrder(claims auth.Claims, snap OrderSnapshot) bool {
 	}
 }
 
+func shouldReturnNoContent(snap OrderSnapshot, rawLastEventID string) bool {
+	if !snap.Status.IsTerminal() {
+		return false
+	}
+	trimmed := strings.TrimSpace(rawLastEventID)
+	if trimmed == "" {
+		return false
+	}
+	lastID, err := strconv.Atoi(trimmed)
+	return err == nil && lastID >= snap.EventSeq
+}
+
 func isActiveTrackingStatus(status domain.OrderStatus) bool {
 	return status == domain.OrderStatusReady || status == domain.OrderStatusPickedUp
 }
 
-func (h *Handler) handleTrackStream(ctx context.Context, _ *TrackInput, send sse.Sender) {
+func (h *Handler) handleTrackStream(ctx context.Context, input *TrackInput, send sse.Sender) {
 	if h.deps.Metrics != nil {
 		h.deps.Metrics.ActiveSSEStreams.Add(1)
 		defer h.deps.Metrics.ActiveSSEStreams.Add(-1)
@@ -195,24 +214,29 @@ func (h *Handler) handleTrackStream(ctx context.Context, _ *TrackInput, send sse
 	}
 	defer func() { _ = sub.Close() }()
 
-	state, ok := h.sendInitialFrames(ctx, snap, send)
-	if !ok {
+	state, ok, terminal := h.sendInitialFrames(ctx, snap, input.LastEventID, send)
+	if !ok || terminal {
 		return
 	}
 
 	h.streamLoop(ctx, sub, state, send)
 }
 
-func (h *Handler) sendInitialFrames(ctx context.Context, snap OrderSnapshot, send sse.Sender) (streamState, bool) {
+func (h *Handler) sendInitialFrames(ctx context.Context, snap OrderSnapshot, lastEventIDRaw string, send sse.Sender) (streamState, bool, bool) {
 	// Reload snapshot after subscribe so no state_event is lost in the gap.
 	fresh, err := h.store.LoadOrderSnapshot(ctx, snap.ID)
 	if err != nil {
-		return streamState{}, false
+		return streamState{}, false, false
 	}
 	snap = fresh
 
 	riderLoc := h.fetchRiderLocation(ctx, snap.Status, snap.RiderID)
 	eta := computeSnapshotETA(snap, riderLoc)
+
+	if lastID, missed, ok := h.resolveReplayEvents(ctx, snap, lastEventIDRaw); ok {
+		lastSent, replayOK := h.replayMissedEvents(snap, lastID, missed, riderLoc, eta, send)
+		return streamState{snap: snap, lastSentSeq: lastSent, hasLiveLoc: riderLoc != nil}, replayOK, snap.Status.IsTerminal()
+	}
 
 	frame := SnapshotFrame{
 		Kind:          domain.TrackEventKindSnapshot,
@@ -228,14 +252,113 @@ func (h *Handler) sendInitialFrames(ctx context.Context, snap OrderSnapshot, sen
 		IDString: strconv.Itoa(snap.EventSeq),
 		Data:     frame,
 	}); err != nil {
-		return streamState{}, false
+		return streamState{}, false, false
 	}
-	return streamState{snap: snap, lastSentSeq: snap.EventSeq, hasLiveLoc: riderLoc != nil}, true
+	return streamState{snap: snap, lastSentSeq: snap.EventSeq, hasLiveLoc: riderLoc != nil}, true, snap.Status.IsTerminal()
+}
+
+func (h *Handler) resolveReplayEvents(ctx context.Context, snap OrderSnapshot, raw string) (int, []StoredEvent, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, nil, false
+	}
+	lastID, err := strconv.Atoi(trimmed)
+	if err != nil || lastID < 0 || lastID > snap.EventSeq {
+		return 0, nil, false
+	}
+	if lastID == snap.EventSeq {
+		if lastID == 0 {
+			return 0, nil, true
+		}
+		exists, exErr := h.store.EventExists(ctx, snap.ID, lastID)
+		if exErr != nil || !exists {
+			return 0, nil, false
+		}
+		return lastID, nil, true
+	}
+	missed, err := h.store.ListMissedEvents(ctx, snap.ID, lastID)
+	if err != nil || len(missed) == 0 || missed[0].OrderSeq > lastID+1 {
+		return 0, nil, false
+	}
+	return lastID, missed, true
+}
+
+func (h *Handler) replayMissedEvents(
+	snap OrderSnapshot,
+	lastID int,
+	missed []StoredEvent,
+	riderLoc *domain.Coords,
+	eta int,
+	send sse.Sender,
+) (int, bool) {
+	if len(missed) == 0 {
+		// Immediate first-byte flush so EventSource.onopen never stalls behind proxies.
+		if err := send.Comment("connected"); err != nil {
+			return lastID, false
+		}
+		return lastID, true
+	}
+
+	lastSent := lastID
+	for _, ev := range missed {
+		evStatus := eventTypeToStatus(ev.EventType, snap.Status)
+		evLoc := riderLoc
+		if !isActiveTrackingStatus(evStatus) {
+			evLoc = nil
+		}
+		frame := StateEventFrame{
+			Kind:          domain.TrackEventKindStateEvent,
+			OrderSeq:      ev.OrderSeq,
+			OrderID:       snap.ID,
+			Status:        evStatus,
+			RiderLocation: evLoc,
+			ETASeconds:    eta,
+			EventType:     ev.EventType,
+			OccurredAt:    ev.CreatedAt,
+		}
+		if err := send(sse.Message{
+			IDString: strconv.Itoa(ev.OrderSeq),
+			Data:     frame,
+		}); err != nil {
+			return lastSent, false
+		}
+		lastSent = ev.OrderSeq
+	}
+	return lastSent, true
+}
+
+type staleLocationTimer struct {
+	timer *time.Timer
+	ch    <-chan time.Time
+}
+
+func (t *staleLocationTimer) arm(d time.Duration) {
+	t.disarm()
+	t.timer = time.NewTimer(d)
+	t.ch = t.timer.C
+}
+
+func (t *staleLocationTimer) disarm() {
+	if t.timer != nil {
+		t.timer.Stop()
+		t.timer = nil
+	}
+	t.ch = nil
+}
+
+func (t *staleLocationTimer) armIfActive(state streamState, d time.Duration) {
+	if state.hasLiveLoc && isActiveTrackingStatus(state.snap.Status) {
+		t.arm(d)
+	}
 }
 
 func (h *Handler) streamLoop(ctx context.Context, sub Subscription, state streamState, send sse.Sender) {
 	heartbeat := time.NewTimer(h.deps.HeartbeatInterval)
 	defer heartbeat.Stop()
+
+	var stale staleLocationTimer
+	defer stale.disarm()
+	stale.armIfActive(state, h.deps.StaleRiderInterval)
 
 	msgCh := sub.Channel()
 	for {
@@ -249,18 +372,46 @@ func (h *Handler) streamLoop(ctx context.Context, sub Subscription, state stream
 				return
 			}
 			heartbeat.Reset(h.deps.HeartbeatInterval)
+		case <-stale.ch:
+			if !h.handleStaleLocationTick(ctx, &state, &stale, send) {
+				return
+			}
 		case payload, ok := <-msgCh:
 			if !ok {
 				return
 			}
-			if !h.handlePubSubMessage(payload, &state, send) {
+			if !h.handlePubSubMessage(payload, &state, &stale, send) {
 				return
 			}
 		}
 	}
 }
 
-func (h *Handler) handlePubSubMessage(payload string, state *streamState, send sse.Sender) bool {
+func (h *Handler) handleStaleLocationTick(ctx context.Context, state *streamState, stale *staleLocationTimer, send sse.Sender) bool {
+	stale.disarm()
+	if !isActiveTrackingStatus(state.snap.Status) {
+		state.hasLiveLoc = false
+		return true
+	}
+	if freshLoc := h.fetchRiderLocation(ctx, state.snap.Status, state.snap.RiderID); freshLoc != nil {
+		stale.arm(h.deps.StaleRiderInterval)
+		return true
+	}
+	state.hasLiveLoc = false
+	frame := LocationTickFrame{
+		Kind:          domain.TrackEventKindLocationTick,
+		OrderSeq:      0,
+		OrderID:       state.snap.ID,
+		Status:        state.snap.Status,
+		RiderLocation: nil,
+		ETASeconds:    computeSnapshotETA(state.snap, nil),
+		EventType:     "LOCATION_STALE",
+		OccurredAt:    time.Now().UTC(),
+	}
+	return send(sse.Message{Data: frame}) == nil
+}
+
+func (h *Handler) handlePubSubMessage(payload string, state *streamState, stale *staleLocationTimer, send sse.Sender) bool {
 	var ev domain.TrackEvent
 	if err := json.Unmarshal([]byte(payload), &ev); err != nil {
 		return true
@@ -276,8 +427,37 @@ func (h *Handler) handlePubSubMessage(payload string, state *streamState, send s
 		return false
 	}
 	state.lastSentSeq = nextSeq
-	state.snap.Status = ev.Status
-	return true
+	h.updateStreamStaleTimer(ev, state, stale)
+	return ev.Kind != domain.TrackEventKindStateEvent || !ev.Status.IsTerminal()
+}
+
+func (h *Handler) updateStreamStaleTimer(ev domain.TrackEvent, state *streamState, stale *staleLocationTimer) {
+	switch ev.Kind {
+	case domain.TrackEventKindLocationTick:
+		if ev.RiderLocation != nil && isActiveTrackingStatus(ev.Status) {
+			state.snap.Status = ev.Status
+			state.hasLiveLoc = true
+			stale.arm(h.deps.StaleRiderInterval)
+		} else {
+			state.hasLiveLoc = false
+			stale.disarm()
+		}
+	case domain.TrackEventKindStateEvent:
+		state.snap.Status = ev.Status
+		if !isActiveTrackingStatus(ev.Status) {
+			state.hasLiveLoc = false
+			stale.disarm()
+		} else if ev.RiderLocation != nil {
+			state.hasLiveLoc = true
+			stale.arm(h.deps.StaleRiderInterval)
+		}
+	case domain.TrackEventKindSnapshot:
+		state.snap.Status = ev.Status
+		if !isActiveTrackingStatus(ev.Status) {
+			state.hasLiveLoc = false
+			stale.disarm()
+		}
+	}
 }
 
 func dispatchSSEEvent(ev domain.TrackEvent, lastSentSeq int, send sse.Sender) (int, error) {
@@ -336,4 +516,23 @@ func computeSnapshotETA(snap OrderSnapshot, riderLoc *domain.Coords) int {
 		Dropoff:              snap.Dropoff,
 		Rider:                riderLoc,
 	})
+}
+
+func eventTypeToStatus(eventType string, fallback domain.OrderStatus) domain.OrderStatus {
+	switch eventType {
+	case "ORDER_PLACED", "PAYMENT_SUCCEEDED", "PAYMENT_FAILED":
+		return domain.OrderStatusPlaced
+	case "ORDER_ACCEPTED":
+		return domain.OrderStatusAccepted
+	case "ORDER_READY", "OFFER_CREATED", "OFFER_EXPIRED", "RIDER_ASSIGNED":
+		return domain.OrderStatusReady
+	case "ORDER_PICKED_UP":
+		return domain.OrderStatusPickedUp
+	case "ORDER_DELIVERED":
+		return domain.OrderStatusDelivered
+	case "ORDER_CANCELLED":
+		return domain.OrderStatusCancelled
+	default:
+		return fallback
+	}
 }
