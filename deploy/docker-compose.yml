@@ -31,6 +31,7 @@ services:
     mem_limit: 256m
     ports:
       - "127.0.0.1:6379:6379"
+    command: redis-server --appendonly yes --appendfsync everysec --auto-aof-rewrite-percentage 100 --auto-aof-rewrite-min-size 16mb --maxmemory 128mb --maxmemory-policy volatile-lru --client-output-buffer-limit pubsub 32mb 8mb 60
     volumes:
       - redis_data:/data
     healthcheck:
