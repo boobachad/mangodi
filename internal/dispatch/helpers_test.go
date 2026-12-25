@@ -190,6 +190,16 @@ func seedRider(t *testing.T, env *testEnv, capacity, activeOrders int, lat, lng 
 	return id
 }
 
+func startRiver(t *testing.T, env *testEnv) func() {
+	t.Helper()
+	require.NoError(t, env.riverClient.Start(context.Background()))
+	return func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		require.NoError(t, env.riverClient.Stop(stopCtx))
+	}
+}
+
 func seedReadyOrder(t *testing.T, env *testEnv, customerID, restID uuid.UUID, dropLat, dropLng float64) uuid.UUID {
 	t.Helper()
 	id := uuid.New()
