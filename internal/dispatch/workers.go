@@ -26,6 +26,7 @@ const (
 	timeoutScheduleMargin = 250 * time.Millisecond
 	earlyFireSnoozeMargin = 100 * time.Millisecond
 	riderCooldownTTL      = 60 * time.Second
+	staleSweepBatchLimit  = 100
 )
 
 type DispatchOrderWorker struct {
@@ -370,6 +371,144 @@ func (w *OfferTimeoutWorker) recordPostExpiry(ctx context.Context, riderID uuid.
 		w.metrics.OffersExpired.Add(1)
 	}
 	setRiderCooldown(ctx, w.rdb, riderID, w.logger)
+}
+
+type SweepStaleOffersWorker struct {
+	river.WorkerDefaults[jobs.SweepStaleOffersArgs]
+
+	pool        *pgxpool.Pool
+	rdb         *redis.Client
+	metrics     *telemetry.Metrics
+	logger      *slog.Logger
+	riverClient *river.Client[pgx.Tx]
+}
+
+func (w *SweepStaleOffersWorker) SetRiverClient(c *river.Client[pgx.Tx]) {
+	w.riverClient = c
+}
+
+func NewSweepStaleOffersWorker(
+	pool *pgxpool.Pool,
+	rdb *redis.Client,
+	metrics *telemetry.Metrics,
+	logger *slog.Logger,
+) *SweepStaleOffersWorker {
+	return &SweepStaleOffersWorker{
+		pool:    pool,
+		rdb:     rdb,
+		metrics: metrics,
+		logger:  logger,
+	}
+}
+
+type staleOfferRow struct {
+	offerID uuid.UUID
+	orderID uuid.UUID
+	attempt int
+}
+
+func (w *SweepStaleOffersWorker) Work(ctx context.Context, job *river.Job[jobs.SweepStaleOffersArgs]) error {
+	riverClient := resolveRiverClient(ctx, w.riverClient)
+
+	stale, err := w.findStaleOffers(ctx)
+	if err != nil {
+		return err
+	}
+
+	for _, item := range stale {
+		expiredRider, expired, sweepErr := w.expireSingleStaleOffer(ctx, riverClient, item)
+		if sweepErr != nil {
+			if w.logger != nil {
+				w.logger.WarnContext(ctx, "sweep stale offer failed", slog.String("offer_id", item.offerID.String()), slog.String("error", sweepErr.Error()))
+			}
+			continue
+		}
+		if expired {
+			if w.metrics != nil {
+				w.metrics.OffersExpired.Add(1)
+			}
+			setRiderCooldown(ctx, w.rdb, expiredRider, w.logger)
+		}
+	}
+
+	return completeJobOnly(ctx, w.pool, job)
+}
+
+func (w *SweepStaleOffersWorker) findStaleOffers(ctx context.Context) ([]staleOfferRow, error) {
+	rows, err := w.pool.Query(ctx, `
+		SELECT id, order_id, attempt
+		FROM dispatch_offers
+		WHERE status = 'PENDING' AND expires_at < clock_timestamp() - INTERVAL '5 seconds'
+		ORDER BY expires_at ASC
+		LIMIT $1
+	`, staleSweepBatchLimit)
+	if err != nil {
+		return nil, fmt.Errorf("query stale offers: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]staleOfferRow, 0)
+	for rows.Next() {
+		var r staleOfferRow
+		if err := rows.Scan(&r.offerID, &r.orderID, &r.attempt); err != nil {
+			return nil, fmt.Errorf("scan stale offer: %w", err)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (w *SweepStaleOffersWorker) expireSingleStaleOffer(
+	ctx context.Context,
+	riverClient *river.Client[pgx.Tx],
+	item staleOfferRow,
+) (uuid.UUID, bool, error) {
+	tx, err := w.pool.Begin(ctx)
+	if err != nil {
+		return uuid.Nil, false, fmt.Errorf("begin sweep tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var (
+		orderStatus string
+		assignedTo  *uuid.UUID
+		seq         int
+	)
+	if err := tx.QueryRow(ctx, `
+		SELECT status, rider_id, event_seq
+		FROM orders
+		WHERE id = $1
+		FOR NO KEY UPDATE
+	`, item.orderID).Scan(&orderStatus, &assignedTo, &seq); err != nil {
+		return uuid.Nil, false, fmt.Errorf("lock order in sweep: %w", err)
+	}
+
+	var (
+		offerStatus string
+		riderID     uuid.UUID
+		expiresAt   time.Time
+		dbNow       time.Time
+	)
+	if err := tx.QueryRow(ctx, `
+		SELECT status, rider_id, expires_at, clock_timestamp() AS db_now
+		FROM dispatch_offers
+		WHERE id = $1
+		FOR NO KEY UPDATE
+	`, item.offerID).Scan(&offerStatus, &riderID, &expiresAt, &dbNow); err != nil {
+		return uuid.Nil, false, fmt.Errorf("lock offer in sweep: %w", err)
+	}
+
+	if offerStatus != string(domain.OfferStatusPending) || expiresAt.After(dbNow) {
+		return uuid.Nil, false, nil
+	}
+
+	if err := expireOfferInTx(ctx, tx, riverClient, item.orderID, item.offerID, riderID, orderStatus, assignedTo, item.attempt); err != nil {
+		return uuid.Nil, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return uuid.Nil, false, fmt.Errorf("commit sweep tx: %w", err)
+	}
+	return riderID, true, nil
 }
 
 func expireOfferInTx(
