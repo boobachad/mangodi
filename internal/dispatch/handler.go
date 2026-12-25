@@ -24,6 +24,8 @@ import (
 	"github.com/boobachad/mangodi/internal/telemetry"
 )
 
+const postCommitPublishTimeout = 2 * time.Second
+
 type Handler struct {
 	pool        *pgxpool.Pool
 	rdb         *redis.Client
@@ -166,6 +168,19 @@ func (h *Handler) acceptOffer(ctx context.Context, in *acceptOfferInput) (*accep
 			domain.NewAppError(http.StatusBadRequest, domain.ErrCodeValidationError, "invalid offer id"))
 	}
 
+	if h.locator != nil {
+		online, locErr := h.locator.IsRiderOnline(ctx, riderID)
+		if locErr != nil {
+			return nil, httpapi.ToHumaError(ctx, h.logger, locErr)
+		}
+		if !online {
+			return nil, httpapi.ToHumaError(ctx, h.logger, h.expireOfferOnOfflineAccept(ctx, riderID, offerID))
+		}
+		if loc, err := h.locator.GetRiderLocation(ctx, riderID); err == nil {
+			_ = loc
+		}
+	}
+
 	var res acceptResult
 	err = db.WithTxRetry(ctx, h.pool, func(txCtx context.Context, tx pgx.Tx) error {
 		var txErr error
@@ -176,12 +191,101 @@ func (h *Handler) acceptOffer(ctx context.Context, in *acceptOfferInput) (*accep
 		return nil, httpapi.ToHumaError(ctx, h.logger, err)
 	}
 
+	h.publishRiderAssigned(ctx, res, riderID)
+
 	out := &acceptOfferOutput{}
 	out.Body.OfferID = offerID.String()
 	out.Body.OrderID = res.orderID.String()
 	out.Body.RiderID = riderID.String()
 	out.Body.Status = string(domain.OfferStatusAccepted)
 	return out, nil
+}
+
+func (h *Handler) expireOfferOnOfflineAccept(ctx context.Context, riderID, offerID uuid.UUID) error {
+	var expired bool
+	err := db.WithTxRetry(ctx, h.pool, func(txCtx context.Context, tx pgx.Tx) error {
+		var txErr error
+		expired, txErr = h.expireOfferOnOfflineTx(txCtx, tx, riderID, offerID)
+		return txErr
+	})
+	if err != nil {
+		return err
+	}
+	if expired {
+		setRiderCooldown(ctx, h.rdb, riderID, h.logger)
+	}
+	if h.metrics != nil {
+		if expired {
+			h.metrics.OffersExpired.Add(1)
+		}
+		h.metrics.Accept409Expired.Add(1)
+	}
+	return domain.NewAppError(http.StatusConflict, domain.ErrCodeOfferExpired, "rider is offline; dispatch offer expired")
+}
+
+func (h *Handler) expireOfferOnOfflineTx(ctx context.Context, tx pgx.Tx, riderID, offerID uuid.UUID) (bool, error) {
+	var orderID uuid.UUID
+	err := tx.QueryRow(ctx, "SELECT order_id FROM dispatch_offers WHERE id = $1", offerID).Scan(&orderID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, domain.NewAppError(http.StatusNotFound, domain.ErrCodeNotFound, "dispatch offer not found")
+	}
+	if err != nil {
+		return false, fmt.Errorf("lookup offline offer order_id: %w", err)
+	}
+
+	// Strict global lock order: orders -> riders -> dispatch_offers using FOR NO KEY UPDATE.
+	var (
+		orderStatus string
+		assignedTo  *uuid.UUID
+	)
+	if err := tx.QueryRow(ctx, `
+		SELECT status, rider_id
+		FROM orders
+		WHERE id = $1
+		FOR NO KEY UPDATE
+	`, orderID).Scan(&orderStatus, &assignedTo); err != nil {
+		return false, fmt.Errorf("lock order for offline accept: %w", err)
+	}
+
+	var lockedRider uuid.UUID
+	err = tx.QueryRow(ctx, `
+		SELECT id
+		FROM riders
+		WHERE id = $1
+		FOR NO KEY UPDATE
+	`, riderID).Scan(&lockedRider)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, domain.NewAppError(http.StatusNotFound, domain.ErrCodeNotFound, "rider not found")
+	}
+	if err != nil {
+		return false, fmt.Errorf("lock rider for offline accept: %w", err)
+	}
+
+	var (
+		offerRiderID uuid.UUID
+		offerStatus  string
+		attempt      int
+	)
+	if err := tx.QueryRow(ctx, `
+		SELECT rider_id, status, attempt
+		FROM dispatch_offers
+		WHERE id = $1
+		FOR NO KEY UPDATE
+	`, offerID).Scan(&offerRiderID, &offerStatus, &attempt); err != nil {
+		return false, fmt.Errorf("lock dispatch_offer for offline accept: %w", err)
+	}
+
+	if offerRiderID != riderID {
+		return false, domain.NewAppError(http.StatusForbidden, domain.ErrCodeForbidden, "offer does not belong to rider")
+	}
+	if offerStatus != string(domain.OfferStatusPending) {
+		return false, nil
+	}
+
+	if err := expireOfferInTx(ctx, tx, h.riverClient, orderID, offerID, riderID, orderStatus, assignedTo, attempt); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 type lockedAcceptData struct {
@@ -356,6 +460,55 @@ func (h *Handler) validateAcceptState(
 		return domain.NewAppError(http.StatusConflict, domain.ErrCodeRiderAtCapacity, "rider has reached maximum active order capacity")
 	}
 	return nil
+}
+
+func (h *Handler) publishRiderAssigned(ctx context.Context, res acceptResult, riderID uuid.UUID) {
+	if h.pub == nil {
+		return
+	}
+	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitPublishTimeout)
+	defer cancel()
+
+	var restCoords domain.Coords
+	_ = h.pool.QueryRow(pubCtx, `SELECT lat, lng FROM restaurants WHERE id = $1`, res.restaurantID).Scan(&restCoords.Lat, &restCoords.Lng)
+
+	var riderLoc *domain.Coords
+	if h.locator != nil {
+		if loc, err := h.locator.GetRiderLocation(pubCtx, riderID); err == nil {
+			riderLoc = loc
+		}
+	}
+
+	stops, stopsErr := db.LoadRiderRouteStops(pubCtx, h.pool, riderID)
+	if stopsErr != nil && h.logger != nil {
+		h.logger.WarnContext(pubCtx, "failed to load rider route stops",
+			slog.String("order_id", res.orderID.String()),
+			slog.String("rider_id", riderID.String()),
+			slog.String("error", stopsErr.Error()),
+		)
+	}
+	etaSec := domain.CalculateBatchedETA(domain.ETAInput{
+		Status:               domain.OrderStatusReady,
+		HasRider:             true,
+		Restaurant:           restCoords,
+		Dropoff:              res.dropoff,
+		Rider:                riderLoc,
+		RemainingPrepSeconds: 0,
+	}, stops, res.orderID)
+
+	ev := domain.TrackEvent{
+		Kind:          domain.TrackEventKindStateEvent,
+		OrderSeq:      res.eventSeq,
+		OrderID:       res.orderID,
+		Status:        domain.OrderStatusReady,
+		RiderLocation: riderLoc,
+		ETASeconds:    etaSec,
+		EventType:     "RIDER_ASSIGNED",
+		OccurredAt:    time.Now().UTC(),
+	}
+	if err := h.pub.PublishTrackEvent(pubCtx, ev); err != nil && h.logger != nil {
+		h.logger.WarnContext(pubCtx, "failed to publish RIDER_ASSIGNED event", slog.String("error", err.Error()))
+	}
 }
 
 func (h *Handler) authorizeRider(authHeader, rawRiderID string) (auth.Claims, uuid.UUID, error) {
