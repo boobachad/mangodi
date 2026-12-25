@@ -24,6 +24,8 @@ import (
 const (
 	defaultOfferTTL       = 30 * time.Second
 	timeoutScheduleMargin = 250 * time.Millisecond
+	earlyFireSnoozeMargin = 100 * time.Millisecond
+	riderCooldownTTL      = 60 * time.Second
 )
 
 type DispatchOrderWorker struct {
@@ -267,6 +269,181 @@ func recordOfferCreatedEvent(ctx context.Context, tx pgx.Tx, orderID, offerID uu
 		return fmt.Errorf("insert OFFER_CREATED event: %w", err)
 	}
 	return nil
+}
+
+type OfferTimeoutWorker struct {
+	river.WorkerDefaults[jobs.OfferTimeoutArgs]
+
+	pool        *pgxpool.Pool
+	rdb         *redis.Client
+	metrics     *telemetry.Metrics
+	logger      *slog.Logger
+	riverClient *river.Client[pgx.Tx]
+}
+
+func (w *OfferTimeoutWorker) SetRiverClient(c *river.Client[pgx.Tx]) {
+	w.riverClient = c
+}
+
+func NewOfferTimeoutWorker(
+	pool *pgxpool.Pool,
+	rdb *redis.Client,
+	metrics *telemetry.Metrics,
+	logger *slog.Logger,
+) *OfferTimeoutWorker {
+	return &OfferTimeoutWorker{
+		pool:    pool,
+		rdb:     rdb,
+		metrics: metrics,
+		logger:  logger,
+	}
+}
+
+func (w *OfferTimeoutWorker) Work(ctx context.Context, job *river.Job[jobs.OfferTimeoutArgs]) error {
+	riverClient := resolveRiverClient(ctx, w.riverClient)
+
+	tx, err := w.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin offer timeout tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Strict global lock order: orders -> dispatch_offers (NEVER reverse).
+	var (
+		orderStatus string
+		assignedTo  *uuid.UUID
+		seq         int
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT status, rider_id, event_seq
+		FROM orders
+		WHERE id = $1
+		FOR NO KEY UPDATE
+	`, job.Args.OrderID).Scan(&orderStatus, &assignedTo, &seq)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return completeAndCommit(ctx, tx, job)
+	}
+	if err != nil {
+		return fmt.Errorf("lock order for timeout: %w", err)
+	}
+
+	var (
+		offerStatus string
+		riderID     uuid.UUID
+		expiresAt   time.Time
+		dbNow       time.Time
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT status, rider_id, expires_at, clock_timestamp() AS db_now
+		FROM dispatch_offers
+		WHERE id = $1
+		FOR NO KEY UPDATE
+	`, job.Args.OfferID).Scan(&offerStatus, &riderID, &expiresAt, &dbNow)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return completeAndCommit(ctx, tx, job)
+	}
+	if err != nil {
+		return fmt.Errorf("lock dispatch_offer for timeout: %w", err)
+	}
+
+	if offerStatus == string(domain.OfferStatusPending) && expiresAt.After(dbNow) {
+		// Roll back without calling JobCompleteTx so River snoozes.
+		return river.JobSnooze(expiresAt.Sub(dbNow) + earlyFireSnoozeMargin)
+	}
+	if offerStatus != string(domain.OfferStatusPending) {
+		return completeAndCommit(ctx, tx, job)
+	}
+
+	if err := expireOfferInTx(ctx, tx, riverClient, job.Args.OrderID, job.Args.OfferID, riderID, orderStatus, assignedTo, job.Args.Attempt); err != nil {
+		return err
+	}
+	if err := completeAndCommit(ctx, tx, job); err != nil {
+		return err
+	}
+
+	w.recordPostExpiry(ctx, riderID)
+	return nil
+}
+
+func (w *OfferTimeoutWorker) recordPostExpiry(ctx context.Context, riderID uuid.UUID) {
+	if w.metrics != nil {
+		w.metrics.OffersExpired.Add(1)
+	}
+	setRiderCooldown(ctx, w.rdb, riderID, w.logger)
+}
+
+func expireOfferInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	riverClient *river.Client[pgx.Tx],
+	orderID uuid.UUID,
+	offerID uuid.UUID,
+	riderID uuid.UUID,
+	orderStatus string,
+	assignedTo *uuid.UUID,
+	attempt int,
+) error {
+	ct, err := tx.Exec(ctx, `
+		UPDATE dispatch_offers
+		SET status = 'EXPIRED', responded_at = clock_timestamp()
+		WHERE id = $1 AND status = 'PENDING'
+	`, offerID)
+	if err != nil {
+		return fmt.Errorf("mark offer expired: %w", err)
+	}
+	if ct.RowsAffected() == 0 {
+		return nil
+	}
+
+	var nextSeq int
+	if err := tx.QueryRow(ctx, `
+		UPDATE orders
+		SET event_seq = event_seq + 1, updated_at = clock_timestamp()
+		WHERE id = $1
+		RETURNING event_seq
+	`, orderID).Scan(&nextSeq); err != nil {
+		return fmt.Errorf("increment event_seq for OFFER_EXPIRED: %w", err)
+	}
+
+	meta, err := json.Marshal(map[string]string{
+		"offer_id": offerID.String(),
+		"rider_id": riderID.String(),
+	})
+	if err != nil {
+		return fmt.Errorf("marshal OFFER_EXPIRED metadata: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO order_events (order_id, order_seq, event_type, actor_id, metadata)
+		VALUES ($1, $2, 'OFFER_EXPIRED', NULL, $3)
+	`, orderID, nextSeq, meta); err != nil {
+		return fmt.Errorf("insert OFFER_EXPIRED event: %w", err)
+	}
+
+	if orderStatus == string(domain.OrderStatusReady) && assignedTo == nil {
+		var maxAttempt int
+		if err := tx.QueryRow(ctx, `
+			SELECT COALESCE(MAX(attempt), $2) FROM dispatch_offers WHERE order_id = $1
+		`, orderID, attempt).Scan(&maxAttempt); err != nil {
+			return fmt.Errorf("query max dispatch attempt: %w", err)
+		}
+		nextAttempt := max(maxAttempt, attempt) + 1
+		if _, err := riverClient.InsertTx(ctx, tx, jobs.DispatchOrderArgs{
+			OrderID: orderID,
+			Attempt: nextAttempt,
+		}, nil); err != nil {
+			return fmt.Errorf("enqueue redispatch after expiry: %w", err)
+		}
+	}
+	return nil
+}
+
+func setRiderCooldown(ctx context.Context, rdb *redis.Client, riderID uuid.UUID, logger *slog.Logger) {
+	if rdb == nil {
+		return
+	}
+	if err := rdb.Set(ctx, domain.RiderCooldownKey(riderID), "1", riderCooldownTTL).Err(); err != nil && logger != nil {
+		logger.WarnContext(ctx, "failed to set rider cooldown", slog.String("rider_id", riderID.String()), slog.String("error", err.Error()))
+	}
 }
 
 func completeJobOnly[T river.JobArgs](ctx context.Context, pool *pgxpool.Pool, job *river.Job[T]) error {
