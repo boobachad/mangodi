@@ -154,6 +154,8 @@ type acceptResult struct {
 	dropoff      domain.Coords
 	eventSeq     int
 	readyAt      *time.Time
+	batchExpired bool
+	batched      bool
 }
 
 func (h *Handler) acceptOffer(ctx context.Context, in *acceptOfferInput) (*acceptOfferOutput, error) {
@@ -168,6 +170,7 @@ func (h *Handler) acceptOffer(ctx context.Context, in *acceptOfferInput) (*accep
 			domain.NewAppError(http.StatusBadRequest, domain.ErrCodeValidationError, "invalid offer id"))
 	}
 
+	var riderLoc *domain.Coords
 	if h.locator != nil {
 		online, locErr := h.locator.IsRiderOnline(ctx, riderID)
 		if locErr != nil {
@@ -177,18 +180,27 @@ func (h *Handler) acceptOffer(ctx context.Context, in *acceptOfferInput) (*accep
 			return nil, httpapi.ToHumaError(ctx, h.logger, h.expireOfferOnOfflineAccept(ctx, riderID, offerID))
 		}
 		if loc, err := h.locator.GetRiderLocation(ctx, riderID); err == nil {
-			_ = loc
+			riderLoc = loc
 		}
 	}
 
 	var res acceptResult
 	err = db.WithTxRetry(ctx, h.pool, func(txCtx context.Context, tx pgx.Tx) error {
 		var txErr error
-		res, txErr = h.acceptOfferTx(txCtx, tx, claims.ActorID, riderID, offerID)
+		res, txErr = h.acceptOfferTx(txCtx, tx, claims.ActorID, riderID, offerID, riderLoc)
 		return txErr
 	})
 	if err != nil {
 		return nil, httpapi.ToHumaError(ctx, h.logger, err)
+	}
+	if res.batchExpired {
+		setRiderCooldown(ctx, h.rdb, riderID, h.logger)
+		if h.metrics != nil {
+			h.metrics.OffersExpired.Add(1)
+			h.metrics.Accept409Expired.Add(1)
+		}
+		return nil, httpapi.ToHumaError(ctx, h.logger,
+			domain.NewAppError(http.StatusConflict, domain.ErrCodeOfferExpired, "batched offer is no longer eligible; offer expired"))
 	}
 
 	h.publishRiderAssigned(ctx, res, riderID)
@@ -293,6 +305,7 @@ type lockedAcceptData struct {
 	orderStatus  string
 	assignedTo   *uuid.UUID
 	restaurantID uuid.UUID
+	pickup       domain.Coords
 	dropoff      domain.Coords
 	readyAt      *time.Time
 	activeOrders int
@@ -316,11 +329,12 @@ func (h *Handler) lockAcceptRows(ctx context.Context, tx pgx.Tx, riderID, offerI
 
 	// Strict global lock order: orders -> riders -> dispatch_offers using FOR NO KEY UPDATE.
 	err = tx.QueryRow(ctx, `
-		SELECT status, rider_id, restaurant_id, dropoff_lat, dropoff_lng, ready_at
-		FROM orders
-		WHERE id = $1
-		FOR NO KEY UPDATE
-	`, d.orderID).Scan(&d.orderStatus, &d.assignedTo, &d.restaurantID, &d.dropoff.Lat, &d.dropoff.Lng, &d.readyAt)
+		SELECT o.status, o.rider_id, o.restaurant_id, o.dropoff_lat, o.dropoff_lng, o.ready_at, r.lat, r.lng
+		FROM orders o
+		JOIN restaurants r ON r.id = o.restaurant_id
+		WHERE o.id = $1
+		FOR NO KEY UPDATE OF o
+	`, d.orderID).Scan(&d.orderStatus, &d.assignedTo, &d.restaurantID, &d.dropoff.Lat, &d.dropoff.Lng, &d.readyAt, &d.pickup.Lat, &d.pickup.Lng)
 	if err != nil {
 		return d, fmt.Errorf("lock order: %w", err)
 	}
@@ -356,6 +370,7 @@ func (h *Handler) acceptOfferTx(
 	actorID uuid.UUID,
 	riderID uuid.UUID,
 	offerID uuid.UUID,
+	riderLoc *domain.Coords,
 ) (acceptResult, error) {
 	d, err := h.lockAcceptRows(ctx, tx, riderID, offerID)
 	if err != nil {
@@ -366,8 +381,19 @@ func (h *Handler) acceptOfferTx(
 		return acceptResult{}, err
 	}
 
+	batchStops, expired, err := h.prepareBatchStopsOnAccept(ctx, tx, riderID, offerID, riderLoc, d)
+	if err != nil {
+		return acceptResult{}, err
+	}
+	if expired {
+		return acceptResult{batchExpired: true}, nil
+	}
+
 	nextSeq, err := applyAcceptMutations(ctx, tx, actorID, riderID, d.orderID, offerID)
 	if err != nil {
+		return acceptResult{}, err
+	}
+	if err := persistAcceptRoute(ctx, tx, riderID, d.activeOrders, batchStops); err != nil {
 		return acceptResult{}, err
 	}
 
@@ -377,7 +403,84 @@ func (h *Handler) acceptOfferTx(
 		dropoff:      d.dropoff,
 		eventSeq:     nextSeq,
 		readyAt:      d.readyAt,
+		batched:      len(batchStops) > 0,
 	}, nil
+}
+
+func (h *Handler) prepareBatchStopsOnAccept(
+	ctx context.Context,
+	tx pgx.Tx,
+	riderID uuid.UUID,
+	offerID uuid.UUID,
+	riderLoc *domain.Coords,
+	d lockedAcceptData,
+) ([]domain.RouteStop, bool, error) {
+	if d.activeOrders != 1 {
+		return nil, false, nil
+	}
+	plan, ok, err := revalidateBatchInTx(ctx, tx, riderID, riderLoc, d.orderID, d.pickup, d.dropoff)
+	if err != nil {
+		return nil, false, err
+	}
+	if ok {
+		return plan.Stops, false, nil
+	}
+	if expErr := expireOfferInTx(ctx, tx, h.riverClient, d.orderID, offerID, riderID, d.orderStatus, d.assignedTo, d.attempt); expErr != nil {
+		return nil, false, expErr
+	}
+	return nil, true, nil
+}
+
+func revalidateBatchInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	riderID uuid.UUID,
+	riderLoc *domain.Coords,
+	orderID uuid.UUID,
+	pickup, dropoff domain.Coords,
+) (domain.BatchRoutePlan, bool, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT o.id, o.status, r.lat, r.lng, o.dropoff_lat, o.dropoff_lng
+		FROM orders o
+		JOIN restaurants r ON r.id = o.restaurant_id
+		WHERE o.rider_id = $1 AND o.status IN ('READY', 'PICKED_UP')
+	`, riderID)
+	if err != nil {
+		return domain.BatchRoutePlan{}, false, fmt.Errorf("query rider active orders for batch revalidation: %w", err)
+	}
+	defer rows.Close()
+
+	type existingOrder struct {
+		id      uuid.UUID
+		status  string
+		pickup  domain.Coords
+		dropoff domain.Coords
+	}
+	var existing []existingOrder
+	for rows.Next() {
+		var o existingOrder
+		if scanErr := rows.Scan(&o.id, &o.status, &o.pickup.Lat, &o.pickup.Lng, &o.dropoff.Lat, &o.dropoff.Lng); scanErr != nil {
+			return domain.BatchRoutePlan{}, false, fmt.Errorf("scan rider active order: %w", scanErr)
+		}
+		existing = append(existing, o)
+	}
+	if err := rows.Err(); err != nil {
+		return domain.BatchRoutePlan{}, false, fmt.Errorf("iterate rider active orders: %w", err)
+	}
+
+	if len(existing) != 1 || existing[0].status != string(domain.OrderStatusReady) {
+		return domain.BatchRoutePlan{}, false, nil
+	}
+	o1 := existing[0]
+	plan, ok := domain.PlanTwoOrderBatch(riderLoc, o1.id, o1.pickup, o1.dropoff, orderID, pickup, dropoff)
+	return plan, ok, nil
+}
+
+func persistAcceptRoute(ctx context.Context, tx pgx.Tx, riderID uuid.UUID, priorActiveOrders int, stops []domain.RouteStop) error {
+	if priorActiveOrders == 1 && len(stops) > 0 {
+		return db.SaveRiderRouteStops(ctx, tx, riderID, stops)
+	}
+	return db.DeleteRiderRoute(ctx, tx, riderID)
 }
 
 func applyAcceptMutations(ctx context.Context, tx pgx.Tx, actorID, riderID, orderID, offerID uuid.UUID) (int, error) {
@@ -469,9 +572,6 @@ func (h *Handler) publishRiderAssigned(ctx context.Context, res acceptResult, ri
 	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitPublishTimeout)
 	defer cancel()
 
-	var restCoords domain.Coords
-	_ = h.pool.QueryRow(pubCtx, `SELECT lat, lng FROM restaurants WHERE id = $1`, res.restaurantID).Scan(&restCoords.Lat, &restCoords.Lng)
-
 	var riderLoc *domain.Coords
 	if h.locator != nil {
 		if loc, err := h.locator.GetRiderLocation(pubCtx, riderID); err == nil {
@@ -487,6 +587,9 @@ func (h *Handler) publishRiderAssigned(ctx context.Context, res acceptResult, ri
 			slog.String("error", stopsErr.Error()),
 		)
 	}
+	var restCoords domain.Coords
+	_ = h.pool.QueryRow(pubCtx, `SELECT lat, lng FROM restaurants WHERE id = $1`, res.restaurantID).Scan(&restCoords.Lat, &restCoords.Lng)
+
 	etaSec := domain.CalculateBatchedETA(domain.ETAInput{
 		Status:               domain.OrderStatusReady,
 		HasRider:             true,
@@ -508,6 +611,58 @@ func (h *Handler) publishRiderAssigned(ctx context.Context, res acceptResult, ri
 	}
 	if err := h.pub.PublishTrackEvent(pubCtx, ev); err != nil && h.logger != nil {
 		h.logger.WarnContext(pubCtx, "failed to publish RIDER_ASSIGNED event", slog.String("error", err.Error()))
+	}
+	if res.batched {
+		h.publishPairedOrderBatchedETA(pubCtx, riderID, res.orderID, riderLoc, stops)
+	}
+}
+
+func (h *Handler) publishPairedOrderBatchedETA(
+	ctx context.Context,
+	riderID uuid.UUID,
+	acceptedOrderID uuid.UUID,
+	riderLoc *domain.Coords,
+	stops []domain.RouteStop,
+) {
+	var (
+		pairedOrderID    uuid.UUID
+		pairedStatus     string
+		dropLat, dropLng float64
+		restLat, restLng float64
+	)
+	err := h.pool.QueryRow(ctx, `
+		SELECT o.id, o.status, o.dropoff_lat, o.dropoff_lng, r.lat, r.lng
+		FROM orders o
+		JOIN restaurants r ON r.id = o.restaurant_id
+		WHERE o.rider_id = $1 AND o.id <> $2 AND o.status IN ('READY', 'PICKED_UP')
+		LIMIT 1
+	`, riderID, acceptedOrderID).Scan(&pairedOrderID, &pairedStatus, &dropLat, &dropLng, &restLat, &restLng)
+	if err != nil {
+		return
+	}
+
+	status := domain.OrderStatus(pairedStatus)
+	etaSec := domain.CalculateBatchedETA(domain.ETAInput{
+		Status:               status,
+		HasRider:             true,
+		Restaurant:           domain.Coords{Lat: restLat, Lng: restLng},
+		Dropoff:              domain.Coords{Lat: dropLat, Lng: dropLng},
+		Rider:                riderLoc,
+		RemainingPrepSeconds: 0,
+	}, stops, pairedOrderID)
+
+	ev := domain.TrackEvent{
+		Kind:          domain.TrackEventKindLocationTick,
+		OrderSeq:      0,
+		OrderID:       pairedOrderID,
+		Status:        status,
+		RiderLocation: riderLoc,
+		ETASeconds:    etaSec,
+		EventType:     "LOCATION_TICK",
+		OccurredAt:    time.Now().UTC(),
+	}
+	if pubErr := h.pub.PublishTrackEvent(ctx, ev); pubErr != nil && h.logger != nil {
+		h.logger.WarnContext(ctx, "failed to publish paired order batched ETA", slog.String("error", pubErr.Error()))
 	}
 }
 
