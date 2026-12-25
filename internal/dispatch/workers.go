@@ -2,6 +2,7 @@ package dispatch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -124,9 +125,143 @@ func (w *DispatchOrderWorker) createOfferTx(
 	job *river.Job[jobs.DispatchOrderArgs],
 	candidates []rankedCandidate,
 ) (bool, error) {
-	_ = riverClient
-	_ = candidates
-	return false, completeJobOnly(ctx, w.pool, job)
+	tx, err := w.pool.Begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("begin dispatch tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	eligible, err := lockOrderAndCheckDispatchable(ctx, tx, job.Args.OrderID)
+	if err != nil {
+		return false, err
+	}
+	if !eligible {
+		return false, completeAndCommit(ctx, tx, job)
+	}
+
+	offerID, chosen, expiresAt, inserted, err := w.insertFirstAvailableOffer(ctx, tx, job.Args, candidates)
+	if err != nil {
+		return false, err
+	}
+
+	if !inserted {
+		if _, err := riverClient.InsertTx(ctx, tx, jobs.DispatchOrderArgs{
+			OrderID: job.Args.OrderID,
+			Attempt: job.Args.Attempt + 1,
+		}, &river.InsertOpts{
+			ScheduledAt: time.Now().Add(3 * time.Second),
+		}); err != nil {
+			return false, fmt.Errorf("enqueue dispatch retry: %w", err)
+		}
+		return false, completeAndCommit(ctx, tx, job)
+	}
+
+	if err := recordOfferCreatedEvent(ctx, tx, job.Args.OrderID, offerID, chosen); err != nil {
+		return false, err
+	}
+	if _, err := riverClient.InsertTx(ctx, tx, jobs.OfferTimeoutArgs{
+		OfferID: offerID,
+		OrderID: job.Args.OrderID,
+		Attempt: job.Args.Attempt,
+	}, &river.InsertOpts{
+		ScheduledAt: expiresAt.Add(timeoutScheduleMargin),
+	}); err != nil {
+		return false, fmt.Errorf("enqueue offer timeout: %w", err)
+	}
+
+	if err := completeAndCommit(ctx, tx, job); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func lockOrderAndCheckDispatchable(ctx context.Context, tx pgx.Tx, orderID uuid.UUID) (bool, error) {
+	var (
+		status  string
+		riderID *uuid.UUID
+		seq     int
+	)
+	err := tx.QueryRow(ctx, `
+		SELECT status, rider_id, event_seq
+		FROM orders
+		WHERE id = $1
+		FOR NO KEY UPDATE
+	`, orderID).Scan(&status, &riderID, &seq)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("lock order for dispatch: %w", err)
+	}
+	if status != string(domain.OrderStatusReady) || riderID != nil {
+		return false, nil
+	}
+
+	var hasPending bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM dispatch_offers WHERE order_id = $1 AND status = 'PENDING')
+	`, orderID).Scan(&hasPending); err != nil {
+		return false, fmt.Errorf("check existing pending offer: %w", err)
+	}
+	return !hasPending, nil
+}
+
+func (w *DispatchOrderWorker) insertFirstAvailableOffer(
+	ctx context.Context,
+	tx pgx.Tx,
+	args jobs.DispatchOrderArgs,
+	candidates []rankedCandidate,
+) (uuid.UUID, rankedCandidate, time.Time, bool, error) {
+	ttlMS := w.offerTTL.Milliseconds()
+	for _, cand := range candidates {
+		candidateOfferID := uuid.New()
+		var (
+			insertedID uuid.UUID
+			expiresAt  time.Time
+		)
+		err := tx.QueryRow(ctx, `
+			INSERT INTO dispatch_offers (id, order_id, rider_id, attempt, status, is_batched, expires_at)
+			SELECT $1, $2, $3, $4, 'PENDING', $5, clock_timestamp() + ($6 * INTERVAL '1 millisecond')
+			WHERE EXISTS (SELECT 1 FROM riders WHERE id = $3 AND active_orders < capacity)
+			ON CONFLICT (rider_id) WHERE status = 'PENDING' DO NOTHING
+			RETURNING id, expires_at
+		`, candidateOfferID, args.OrderID, cand.riderID, args.Attempt, cand.isBatched, ttlMS).Scan(&insertedID, &expiresAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return uuid.Nil, rankedCandidate{}, time.Time{}, false, fmt.Errorf("insert dispatch offer: %w", err)
+		}
+		return insertedID, cand, expiresAt, true, nil
+	}
+	return uuid.Nil, rankedCandidate{}, time.Time{}, false, nil
+}
+
+func recordOfferCreatedEvent(ctx context.Context, tx pgx.Tx, orderID, offerID uuid.UUID, cand rankedCandidate) error {
+	var nextSeq int
+	if err := tx.QueryRow(ctx, `
+		UPDATE orders
+		SET event_seq = event_seq + 1, updated_at = clock_timestamp()
+		WHERE id = $1
+		RETURNING event_seq
+	`, orderID).Scan(&nextSeq); err != nil {
+		return fmt.Errorf("increment event_seq for OFFER_CREATED: %w", err)
+	}
+	meta, err := json.Marshal(map[string]any{
+		"offer_id":   offerID.String(),
+		"rider_id":   cand.riderID.String(),
+		"is_batched": cand.isBatched,
+	})
+	if err != nil {
+		return fmt.Errorf("marshal OFFER_CREATED metadata: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO order_events (order_id, order_seq, event_type, actor_id, metadata)
+		VALUES ($1, $2, 'OFFER_CREATED', NULL, $3)
+	`, orderID, nextSeq, meta); err != nil {
+		return fmt.Errorf("insert OFFER_CREATED event: %w", err)
+	}
+	return nil
 }
 
 func completeJobOnly[T river.JobArgs](ctx context.Context, pool *pgxpool.Pool, job *river.Job[T]) error {
