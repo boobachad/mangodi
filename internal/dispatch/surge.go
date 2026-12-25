@@ -145,18 +145,14 @@ func computeZoneSupplySlots(
 	if locator == nil || len(zoneDemand) == 0 {
 		return supply
 	}
-	for z := range zoneDemand {
-		center := z.center()
-		nearby, err := locator.FindNearbyOnline(ctx, center.Lat, center.Lng, zoneSupplyRadiusKM)
-		if err != nil || len(nearby) == 0 {
-			supply[z] = 0
-			continue
-		}
-		ids := make([]uuid.UUID, 0, len(nearby))
-		for _, nr := range nearby {
-			ids = append(ids, nr.RiderID)
-		}
-		caps, err := loadRiderCapacities(ctx, pool, ids)
+
+	zoneNearby, uniqueIDs := collectUniqueZoneRiders(ctx, locator, zoneDemand, supply)
+	if len(uniqueIDs) == 0 {
+		return supply
+	}
+
+	caps, err := loadRiderCapacities(ctx, pool, uniqueIDs)
+	for z, nearby := range zoneNearby {
 		if err != nil {
 			supply[z] = len(nearby)
 			continue
@@ -170,6 +166,34 @@ func computeZoneSupplySlots(
 		supply[z] = slots
 	}
 	return supply
+}
+
+func collectUniqueZoneRiders(
+	ctx context.Context,
+	locator domain.RiderLocator,
+	zoneDemand map[zoneCell]int,
+	supply map[zoneCell]int,
+) (map[zoneCell][]domain.NearbyRider, []uuid.UUID) {
+	zoneNearby := make(map[zoneCell][]domain.NearbyRider, len(zoneDemand))
+	uniqueSet := make(map[uuid.UUID]struct{})
+	uniqueIDs := make([]uuid.UUID, 0)
+	for z := range zoneDemand {
+		center := z.center()
+		nearby, err := findNearbyForDispatch(ctx, locator, center.Lat, center.Lng, zoneSupplyRadiusKM)
+		if err != nil || len(nearby) == 0 {
+			supply[z] = 0
+			continue
+		}
+		zoneNearby[z] = nearby
+		for _, nr := range nearby {
+			if _, seen := uniqueSet[nr.RiderID]; seen {
+				continue
+			}
+			uniqueSet[nr.RiderID] = struct{}{}
+			uniqueIDs = append(uniqueIDs, nr.RiderID)
+		}
+	}
+	return zoneNearby, uniqueIDs
 }
 
 func comparePrioritizedOrders(a, b prioritizedOrder) int {

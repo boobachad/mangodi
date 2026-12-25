@@ -72,6 +72,9 @@ func (w *DispatchOrderWorker) Work(ctx context.Context, job *river.Job[jobs.Disp
 	if !ready {
 		return completeJobOnly(ctx, w.pool, job)
 	}
+	if err := pruneStaleRidersOnce(ctx, w.locator); err != nil {
+		return err
+	}
 
 	if err := w.dispatchHigherPriorityOrders(ctx, riverClient, job.Args.OrderID); err != nil && w.logger != nil {
 		w.logger.WarnContext(ctx, "surge priority pre-dispatch failed", slog.String("error", err.Error()))
@@ -580,8 +583,10 @@ func setRiderCooldown(ctx context.Context, rdb *redis.Client, riderID uuid.UUID,
 	if rdb == nil {
 		return
 	}
-	if err := rdb.Set(ctx, domain.RiderCooldownKey(riderID), "1", riderCooldownTTL).Err(); err != nil && logger != nil {
-		logger.WarnContext(ctx, "failed to set rider cooldown", slog.String("rider_id", riderID.String()), slog.String("error", err.Error()))
+	cdCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitPublishTimeout)
+	defer cancel()
+	if err := rdb.Set(cdCtx, domain.RiderCooldownKey(riderID), "1", riderCooldownTTL).Err(); err != nil && logger != nil {
+		logger.WarnContext(cdCtx, "failed to set rider cooldown", slog.String("rider_id", riderID.String()), slog.String("error", err.Error()))
 	}
 }
 
@@ -718,6 +723,9 @@ func (w *DispatchFreedSlotWorker) Work(ctx context.Context, job *river.Job[jobs.
 
 	waiting, err := loadWaitingReadyOrders(ctx, w.dispatchW.pool)
 	if err != nil {
+		return err
+	}
+	if err := pruneStaleRidersOnce(ctx, w.dispatchW.locator); err != nil {
 		return err
 	}
 	ranked := prioritizeOrders(ctx, w.dispatchW.pool, w.dispatchW.locator, waiting, time.Now().UTC())

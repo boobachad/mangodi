@@ -58,7 +58,7 @@ func findRankedCandidates(
 	}
 
 	for _, radiusKM := range surgeRadiiKM() {
-		nearby, err := locator.FindNearbyOnline(ctx, ord.pickup.Lat, ord.pickup.Lng, radiusKM)
+		nearby, err := findNearbyForDispatch(ctx, locator, ord.pickup.Lat, ord.pickup.Lng, radiusKM)
 		if err != nil {
 			return nil, fmt.Errorf("find nearby riders (%.0fkm): %w", radiusKM, err)
 		}
@@ -302,4 +302,23 @@ func loadRedisCooldowns(ctx context.Context, rdb *redis.Client, ids []uuid.UUID)
 		}
 	}
 	return out
+}
+
+func findNearbyForDispatch(
+	ctx context.Context,
+	locator domain.RiderLocator,
+	lat, lng, radiusKM float64,
+) ([]domain.NearbyRider, error) {
+	if bp, ok := locator.(domain.BatchPruneLocator); ok {
+		return bp.FindNearbyOnlineNoPrune(ctx, lat, lng, radiusKM)
+	}
+	return locator.FindNearbyOnline(ctx, lat, lng, radiusKM)
+}
+
+func pruneStaleRidersOnce(ctx context.Context, locator domain.RiderLocator) error {
+	if bp, ok := locator.(domain.BatchPruneLocator); ok {
+		_, err := bp.PruneStaleRiders(ctx)
+		return err
+	}
+	return nil
 }
