@@ -15,6 +15,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 
+	"github.com/boobachad/mangodi/internal/db"
 	"github.com/boobachad/mangodi/internal/domain"
 	"github.com/boobachad/mangodi/internal/jobs"
 	"github.com/boobachad/mangodi/internal/telemetry"
@@ -67,6 +68,10 @@ func (w *DispatchOrderWorker) Work(ctx context.Context, job *river.Job[jobs.Disp
 	}
 	if !ready {
 		return completeJobOnly(ctx, w.pool, job)
+	}
+
+	if err := w.dispatchHigherPriorityOrders(ctx, riverClient, job.Args.OrderID); err != nil && w.logger != nil {
+		w.logger.WarnContext(ctx, "surge priority pre-dispatch failed", slog.String("error", err.Error()))
 	}
 
 	candidates, err := findRankedCandidates(ctx, w.pool, w.rdb, w.locator, ord)
@@ -149,7 +154,7 @@ func (w *DispatchOrderWorker) createOfferTx(
 			OrderID: job.Args.OrderID,
 			Attempt: job.Args.Attempt + 1,
 		}, &river.InsertOpts{
-			ScheduledAt: time.Now().Add(3 * time.Second),
+			ScheduledAt: time.Now().Add(RetryBackoff(job.Args.Attempt)),
 		}); err != nil {
 			return false, fmt.Errorf("enqueue dispatch retry: %w", err)
 		}
@@ -288,4 +293,84 @@ func resolveRiverClient(ctx context.Context, fallback *river.Client[pgx.Tx]) *ri
 		return c
 	}
 	return fallback
+}
+
+const maxPriorityDispatchAttempts = 5
+
+func (w *DispatchOrderWorker) dispatchHigherPriorityOrders(
+	ctx context.Context,
+	riverClient *river.Client[pgx.Tx],
+	targetOrderID uuid.UUID,
+) error {
+	waiting, err := loadWaitingReadyOrders(ctx, w.pool)
+	if err != nil || len(waiting) <= 1 {
+		return err
+	}
+	ranked := prioritizeOrders(ctx, w.pool, w.locator, waiting, time.Now().UTC())
+	attempts := 0
+	for _, item := range ranked {
+		if item.ord.orderID == targetOrderID || attempts >= maxPriorityDispatchAttempts {
+			break
+		}
+		attempts++
+		created, err := w.tryDispatchPriorityOrder(ctx, riverClient, item.ord)
+		if err != nil {
+			return err
+		}
+		if created && w.metrics != nil {
+			w.metrics.OffersCreated.Add(1)
+		}
+	}
+	return nil
+}
+
+func (w *DispatchOrderWorker) tryDispatchPriorityOrder(
+	ctx context.Context,
+	riverClient *river.Client[pgx.Tx],
+	ord orderContext,
+) (bool, error) {
+	candidates, err := findRankedCandidates(ctx, w.pool, w.rdb, w.locator, ord)
+	if err != nil || len(candidates) == 0 {
+		return false, err
+	}
+
+	var created bool
+	err = db.WithTxRetry(ctx, w.pool, func(txCtx context.Context, tx pgx.Tx) error {
+		created = false
+		eligible, txErr := lockOrderAndCheckDispatchable(txCtx, tx, ord.orderID)
+		if txErr != nil || !eligible {
+			return txErr
+		}
+
+		var maxAttempt int
+		if txErr := tx.QueryRow(txCtx, `
+			SELECT COALESCE(MAX(attempt), 0) FROM dispatch_offers WHERE order_id = $1
+		`, ord.orderID).Scan(&maxAttempt); txErr != nil {
+			return fmt.Errorf("query priority order attempt: %w", txErr)
+		}
+		args := jobs.DispatchOrderArgs{OrderID: ord.orderID, Attempt: maxAttempt + 1}
+
+		offerID, chosen, expiresAt, inserted, txErr := w.insertFirstAvailableOffer(txCtx, tx, args, candidates)
+		if txErr != nil || !inserted {
+			return txErr
+		}
+		if txErr := recordOfferCreatedEvent(txCtx, tx, ord.orderID, offerID, chosen); txErr != nil {
+			return txErr
+		}
+		if _, txErr := riverClient.InsertTx(txCtx, tx, jobs.OfferTimeoutArgs{
+			OfferID: offerID,
+			OrderID: ord.orderID,
+			Attempt: args.Attempt,
+		}, &river.InsertOpts{
+			ScheduledAt: expiresAt.Add(timeoutScheduleMargin),
+		}); txErr != nil {
+			return fmt.Errorf("enqueue priority offer timeout: %w", txErr)
+		}
+		created = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return created, nil
 }
