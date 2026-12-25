@@ -150,7 +150,7 @@ func (h *Handler) listOffers(ctx context.Context, in *listOffersInput) (*listOff
 
 type acceptResult struct {
 	orderID      uuid.UUID
-	restaurantID uuid.UUID
+	pickup       domain.Coords
 	dropoff      domain.Coords
 	eventSeq     int
 	readyAt      *time.Time
@@ -194,7 +194,9 @@ func (h *Handler) acceptOffer(ctx context.Context, in *acceptOfferInput) (*accep
 		return nil, httpapi.ToHumaError(ctx, h.logger, err)
 	}
 	if res.batchExpired {
-		setRiderCooldown(ctx, h.rdb, riderID, h.logger)
+		cdCtx, cdCancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitPublishTimeout)
+		setRiderCooldown(cdCtx, h.rdb, riderID, h.logger)
+		cdCancel()
 		if h.metrics != nil {
 			h.metrics.OffersExpired.Add(1)
 			h.metrics.Accept409Expired.Add(1)
@@ -224,7 +226,9 @@ func (h *Handler) expireOfferOnOfflineAccept(ctx context.Context, riderID, offer
 		return err
 	}
 	if expired {
-		setRiderCooldown(ctx, h.rdb, riderID, h.logger)
+		cdCtx, cdCancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitPublishTimeout)
+		setRiderCooldown(cdCtx, h.rdb, riderID, h.logger)
+		cdCancel()
 	}
 	if h.metrics != nil {
 		if expired {
@@ -398,12 +402,12 @@ func (h *Handler) acceptOfferTx(
 	}
 
 	return acceptResult{
-		orderID:      d.orderID,
-		restaurantID: d.restaurantID,
-		dropoff:      d.dropoff,
-		eventSeq:     nextSeq,
-		readyAt:      d.readyAt,
-		batched:      len(batchStops) > 0,
+		orderID:  d.orderID,
+		pickup:   d.pickup,
+		dropoff:  d.dropoff,
+		eventSeq: nextSeq,
+		readyAt:  d.readyAt,
+		batched:  len(batchStops) > 0,
 	}, nil
 }
 
@@ -587,13 +591,10 @@ func (h *Handler) publishRiderAssigned(ctx context.Context, res acceptResult, ri
 			slog.String("error", stopsErr.Error()),
 		)
 	}
-	var restCoords domain.Coords
-	_ = h.pool.QueryRow(pubCtx, `SELECT lat, lng FROM restaurants WHERE id = $1`, res.restaurantID).Scan(&restCoords.Lat, &restCoords.Lng)
-
 	etaSec := domain.CalculateBatchedETA(domain.ETAInput{
 		Status:               domain.OrderStatusReady,
 		HasRider:             true,
-		Restaurant:           restCoords,
+		Restaurant:           res.pickup,
 		Dropoff:              res.dropoff,
 		Rider:                riderLoc,
 		RemainingPrepSeconds: 0,
