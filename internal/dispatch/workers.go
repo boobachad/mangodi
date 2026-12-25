@@ -80,7 +80,7 @@ func (w *DispatchOrderWorker) Work(ctx context.Context, job *river.Job[jobs.Disp
 		w.logger.WarnContext(ctx, "surge priority pre-dispatch failed", slog.String("error", err.Error()))
 	}
 
-	candidates, err := findRankedCandidates(ctx, w.pool, w.rdb, w.locator, ord)
+	candidates, err := findRankedCandidates(ctx, w.pool, w.rdb, w.locator, ord, w.logger)
 	if err != nil {
 		return err
 	}
@@ -419,6 +419,9 @@ func (w *SweepStaleOffersWorker) Work(ctx context.Context, job *river.Job[jobs.S
 	}
 
 	for _, item := range stale {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		expiredRider, expired, sweepErr := w.expireSingleStaleOffer(ctx, riverClient, item)
 		if sweepErr != nil {
 			if w.logger != nil {
@@ -627,7 +630,7 @@ func (w *DispatchOrderWorker) dispatchHigherPriorityOrders(
 	if err != nil || len(waiting) <= 1 {
 		return err
 	}
-	ranked := prioritizeOrders(ctx, w.pool, w.locator, waiting, time.Now().UTC())
+	ranked := prioritizeOrders(ctx, w.pool, w.locator, waiting, time.Now().UTC(), w.logger)
 	attempts := 0
 	for _, item := range ranked {
 		if item.ord.orderID == targetOrderID || attempts >= maxPriorityDispatchAttempts {
@@ -650,7 +653,7 @@ func (w *DispatchOrderWorker) tryDispatchPriorityOrder(
 	riverClient *river.Client[pgx.Tx],
 	ord orderContext,
 ) (bool, error) {
-	candidates, err := findRankedCandidates(ctx, w.pool, w.rdb, w.locator, ord)
+	candidates, err := findRankedCandidates(ctx, w.pool, w.rdb, w.locator, ord, w.logger)
 	if err != nil || len(candidates) == 0 {
 		return false, err
 	}
@@ -728,7 +731,7 @@ func (w *DispatchFreedSlotWorker) Work(ctx context.Context, job *river.Job[jobs.
 	if err := pruneStaleRidersOnce(ctx, w.dispatchW.locator); err != nil {
 		return err
 	}
-	ranked := prioritizeOrders(ctx, w.dispatchW.pool, w.dispatchW.locator, waiting, time.Now().UTC())
+	ranked := prioritizeOrders(ctx, w.dispatchW.pool, w.dispatchW.locator, waiting, time.Now().UTC(), w.dispatchW.logger)
 	attempts := 0
 	for _, item := range ranked {
 		if attempts >= maxPriorityDispatchAttempts {

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
 	"time"
@@ -100,13 +101,14 @@ func prioritizeOrders(
 	locator domain.RiderLocator,
 	orders []orderContext,
 	now time.Time,
+	logger *slog.Logger,
 ) []prioritizedOrder {
 	zoneDemand := make(map[zoneCell]int, len(orders))
 	for _, ord := range orders {
 		zoneDemand[zoneForCoords(ord.pickup)]++
 	}
 
-	zoneSupply := computeZoneSupplySlots(ctx, pool, locator, zoneDemand)
+	zoneSupply := computeZoneSupplySlotsWithLogger(ctx, pool, locator, zoneDemand, logger)
 
 	ranked := make([]prioritizedOrder, 0, len(orders))
 	for _, ord := range orders {
@@ -135,11 +137,12 @@ func prioritizeOrders(
 	return ranked
 }
 
-func computeZoneSupplySlots(
+func computeZoneSupplySlotsWithLogger(
 	ctx context.Context,
 	pool *pgxpool.Pool,
 	locator domain.RiderLocator,
 	zoneDemand map[zoneCell]int,
+	logger *slog.Logger,
 ) map[zoneCell]int {
 	supply := make(map[zoneCell]int, len(zoneDemand))
 	if locator == nil || len(zoneDemand) == 0 {
@@ -152,6 +155,9 @@ func computeZoneSupplySlots(
 	}
 
 	caps, err := loadRiderCapacities(ctx, pool, uniqueIDs)
+	if err != nil && logger != nil {
+		logger.WarnContext(ctx, "load rider capacities failed; falling back to rider count", slog.String("error", err.Error()))
+	}
 	for z, nearby := range zoneNearby {
 		if err != nil {
 			supply[z] = len(nearby)
@@ -197,9 +203,11 @@ func collectUniqueZoneRiders(
 }
 
 func comparePrioritizedOrders(a, b prioritizedOrder) int {
+	// Higher priority first.
 	if c := cmp.Compare(b.priority, a.priority); c != 0 {
 		return c
 	}
+	// FIFO tie-break: earlier ready_at first.
 	if c := a.ord.readyAt.Compare(b.ord.readyAt); c != 0 {
 		return c
 	}

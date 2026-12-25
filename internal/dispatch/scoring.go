@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -51,6 +52,7 @@ func findRankedCandidates(
 	rdb *redis.Client,
 	locator domain.RiderLocator,
 	ord orderContext,
+	logger *slog.Logger,
 ) ([]rankedCandidate, error) {
 	triedAtMap, err := loadTriedRiders(ctx, pool, ord.orderID)
 	if err != nil {
@@ -66,7 +68,7 @@ func findRankedCandidates(
 			continue
 		}
 
-		candidates, err := scoreNearbyRiders(ctx, pool, rdb, locator, ord, nearby, triedAtMap)
+		candidates, err := scoreNearbyRiders(ctx, pool, rdb, locator, ord, nearby, triedAtMap, logger)
 		if err != nil {
 			return nil, err
 		}
@@ -85,6 +87,7 @@ func scoreNearbyRiders(
 	ord orderContext,
 	nearby []domain.NearbyRider,
 	triedAtMap map[uuid.UUID]time.Time,
+	logger *slog.Logger,
 ) ([]rankedCandidate, error) {
 	ids := make([]uuid.UUID, 0, len(nearby))
 	for _, nr := range nearby {
@@ -99,7 +102,7 @@ func scoreNearbyRiders(
 	if err != nil {
 		return nil, err
 	}
-	cooldownSet := loadRedisCooldowns(ctx, rdb, ids)
+	cooldownSet := loadRedisCooldowns(ctx, rdb, ids, logger)
 
 	ranked := make([]rankedCandidate, 0, len(nearby))
 	for _, nr := range nearby {
@@ -283,7 +286,7 @@ func loadActiveOrderRoutes(ctx context.Context, pool *pgxpool.Pool, ids []uuid.U
 	return out, rows.Err()
 }
 
-func loadRedisCooldowns(ctx context.Context, rdb *redis.Client, ids []uuid.UUID) map[uuid.UUID]struct{} {
+func loadRedisCooldowns(ctx context.Context, rdb *redis.Client, ids []uuid.UUID, logger *slog.Logger) map[uuid.UUID]struct{} {
 	out := make(map[uuid.UUID]struct{})
 	if rdb == nil || len(ids) == 0 {
 		return out
@@ -294,6 +297,9 @@ func loadRedisCooldowns(ctx context.Context, rdb *redis.Client, ids []uuid.UUID)
 	}
 	vals, err := rdb.MGet(ctx, keys...).Result()
 	if err != nil {
+		if logger != nil {
+			logger.WarnContext(ctx, "redis cooldown mget failed", slog.String("error", err.Error()))
+		}
 		return out
 	}
 	for i, val := range vals {
