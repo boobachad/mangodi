@@ -2,10 +2,13 @@ package dispatch
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
@@ -15,6 +18,7 @@ import (
 	"github.com/riverqueue/river"
 
 	"github.com/boobachad/mangodi/internal/auth"
+	"github.com/boobachad/mangodi/internal/db"
 	"github.com/boobachad/mangodi/internal/domain"
 	"github.com/boobachad/mangodi/internal/httpapi"
 	"github.com/boobachad/mangodi/internal/telemetry"
@@ -71,6 +75,21 @@ type listOffersOutput struct {
 	}
 }
 
+type acceptOfferInput struct {
+	RiderID       string `path:"id"`
+	OfferID       string `path:"offerId"`
+	Authorization string `header:"Authorization"`
+}
+
+type acceptOfferOutput struct {
+	Body struct {
+		OfferID string `json:"offer_id"`
+		OrderID string `json:"order_id"`
+		RiderID string `json:"rider_id"`
+		Status  string `json:"status"`
+	}
+}
+
 func (h *Handler) Register(api huma.API) {
 	huma.Register(api, huma.Operation{
 		OperationID: "list-rider-offers",
@@ -79,6 +98,14 @@ func (h *Handler) Register(api huma.API) {
 		Summary:     "List active pending dispatch offers for a rider",
 		Tags:        []string{"Dispatch"},
 	}, h.listOffers)
+
+	huma.Register(api, huma.Operation{
+		OperationID: "accept-rider-offer",
+		Method:      http.MethodPost,
+		Path:        "/api/riders/{id}/offers/{offerId}/accept",
+		Summary:     "Atomically accept a pending dispatch offer",
+		Tags:        []string{"Dispatch"},
+	}, h.acceptOffer)
 }
 
 func (h *Handler) listOffers(ctx context.Context, in *listOffersInput) (*listOffersOutput, error) {
@@ -117,6 +144,218 @@ func (h *Handler) listOffers(ctx context.Context, in *listOffersInput) (*listOff
 	out := &listOffersOutput{}
 	out.Body.Offers = offers
 	return out, nil
+}
+
+type acceptResult struct {
+	orderID      uuid.UUID
+	restaurantID uuid.UUID
+	dropoff      domain.Coords
+	eventSeq     int
+	readyAt      *time.Time
+}
+
+func (h *Handler) acceptOffer(ctx context.Context, in *acceptOfferInput) (*acceptOfferOutput, error) {
+	claims, riderID, err := h.authorizeRider(in.Authorization, in.RiderID)
+	if err != nil {
+		return nil, httpapi.ToHumaError(ctx, h.logger, err)
+	}
+
+	offerID, err := uuid.Parse(in.OfferID)
+	if err != nil {
+		return nil, httpapi.ToHumaError(ctx, h.logger,
+			domain.NewAppError(http.StatusBadRequest, domain.ErrCodeValidationError, "invalid offer id"))
+	}
+
+	var res acceptResult
+	err = db.WithTxRetry(ctx, h.pool, func(txCtx context.Context, tx pgx.Tx) error {
+		var txErr error
+		res, txErr = h.acceptOfferTx(txCtx, tx, claims.ActorID, riderID, offerID)
+		return txErr
+	})
+	if err != nil {
+		return nil, httpapi.ToHumaError(ctx, h.logger, err)
+	}
+
+	out := &acceptOfferOutput{}
+	out.Body.OfferID = offerID.String()
+	out.Body.OrderID = res.orderID.String()
+	out.Body.RiderID = riderID.String()
+	out.Body.Status = string(domain.OfferStatusAccepted)
+	return out, nil
+}
+
+type lockedAcceptData struct {
+	orderID      uuid.UUID
+	orderStatus  string
+	assignedTo   *uuid.UUID
+	restaurantID uuid.UUID
+	dropoff      domain.Coords
+	readyAt      *time.Time
+	activeOrders int
+	capacity     int
+	offerRiderID uuid.UUID
+	offerStatus  string
+	attempt      int
+	expiresAt    time.Time
+	dbNow        time.Time
+}
+
+func (h *Handler) lockAcceptRows(ctx context.Context, tx pgx.Tx, riderID, offerID uuid.UUID) (lockedAcceptData, error) {
+	var d lockedAcceptData
+	err := tx.QueryRow(ctx, "SELECT order_id FROM dispatch_offers WHERE id = $1", offerID).Scan(&d.orderID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return d, domain.NewAppError(http.StatusNotFound, domain.ErrCodeNotFound, "dispatch offer not found")
+	}
+	if err != nil {
+		return d, fmt.Errorf("lookup offer order_id: %w", err)
+	}
+
+	// Strict global lock order: orders -> riders -> dispatch_offers using FOR NO KEY UPDATE.
+	err = tx.QueryRow(ctx, `
+		SELECT status, rider_id, restaurant_id, dropoff_lat, dropoff_lng, ready_at
+		FROM orders
+		WHERE id = $1
+		FOR NO KEY UPDATE
+	`, d.orderID).Scan(&d.orderStatus, &d.assignedTo, &d.restaurantID, &d.dropoff.Lat, &d.dropoff.Lng, &d.readyAt)
+	if err != nil {
+		return d, fmt.Errorf("lock order: %w", err)
+	}
+
+	err = tx.QueryRow(ctx, `
+		SELECT active_orders, capacity
+		FROM riders
+		WHERE id = $1
+		FOR NO KEY UPDATE
+	`, riderID).Scan(&d.activeOrders, &d.capacity)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return d, domain.NewAppError(http.StatusNotFound, domain.ErrCodeNotFound, "rider not found")
+	}
+	if err != nil {
+		return d, fmt.Errorf("lock rider: %w", err)
+	}
+
+	err = tx.QueryRow(ctx, `
+		SELECT rider_id, status, attempt, expires_at, clock_timestamp() AS db_now
+		FROM dispatch_offers
+		WHERE id = $1
+		FOR NO KEY UPDATE
+	`, offerID).Scan(&d.offerRiderID, &d.offerStatus, &d.attempt, &d.expiresAt, &d.dbNow)
+	if err != nil {
+		return d, fmt.Errorf("lock dispatch_offer: %w", err)
+	}
+	return d, nil
+}
+
+func (h *Handler) acceptOfferTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	actorID uuid.UUID,
+	riderID uuid.UUID,
+	offerID uuid.UUID,
+) (acceptResult, error) {
+	d, err := h.lockAcceptRows(ctx, tx, riderID, offerID)
+	if err != nil {
+		return acceptResult{}, err
+	}
+
+	if err := h.validateAcceptState(riderID, d.offerRiderID, d.offerStatus, d.expiresAt, d.dbNow, d.orderStatus, d.assignedTo, d.activeOrders, d.capacity); err != nil {
+		return acceptResult{}, err
+	}
+
+	nextSeq, err := applyAcceptMutations(ctx, tx, actorID, riderID, d.orderID, offerID)
+	if err != nil {
+		return acceptResult{}, err
+	}
+
+	return acceptResult{
+		orderID:      d.orderID,
+		restaurantID: d.restaurantID,
+		dropoff:      d.dropoff,
+		eventSeq:     nextSeq,
+		readyAt:      d.readyAt,
+	}, nil
+}
+
+func applyAcceptMutations(ctx context.Context, tx pgx.Tx, actorID, riderID, orderID, offerID uuid.UUID) (int, error) {
+	ct, err := tx.Exec(ctx, `
+		UPDATE dispatch_offers
+		SET status = 'ACCEPTED', responded_at = clock_timestamp()
+		WHERE id = $1 AND status = 'PENDING'
+	`, offerID)
+	if err != nil {
+		return 0, fmt.Errorf("accept dispatch offer: %w", err)
+	}
+	if ct.RowsAffected() != 1 {
+		return 0, domain.NewAppError(http.StatusConflict, domain.ErrCodeOfferExpired, "dispatch offer is no longer pending")
+	}
+
+	var nextSeq int
+	if err := tx.QueryRow(ctx, `
+		UPDATE orders
+		SET rider_id = $1, assigned_at = clock_timestamp(), updated_at = clock_timestamp(), event_seq = event_seq + 1
+		WHERE id = $2 AND status = 'READY' AND rider_id IS NULL
+		RETURNING event_seq
+	`, riderID, orderID).Scan(&nextSeq); err != nil {
+		return 0, fmt.Errorf("assign rider to order: %w", err)
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE riders
+		SET active_orders = active_orders + 1
+		WHERE id = $1
+	`, riderID); err != nil {
+		return 0, fmt.Errorf("increment rider active_orders: %w", err)
+	}
+
+	meta, err := json.Marshal(map[string]string{
+		"offer_id": offerID.String(),
+		"rider_id": riderID.String(),
+	})
+	if err != nil {
+		return 0, fmt.Errorf("marshal RIDER_ASSIGNED metadata: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO order_events (order_id, order_seq, event_type, actor_id, metadata)
+		VALUES ($1, $2, 'RIDER_ASSIGNED', $3, $4)
+	`, orderID, nextSeq, actorID, meta); err != nil {
+		return 0, fmt.Errorf("insert RIDER_ASSIGNED event: %w", err)
+	}
+	return nextSeq, nil
+}
+
+func (h *Handler) validateAcceptState(
+	riderID uuid.UUID,
+	offerRiderID uuid.UUID,
+	offerStatus string,
+	expiresAt time.Time,
+	dbNow time.Time,
+	orderStatus string,
+	assignedTo *uuid.UUID,
+	activeOrders int,
+	capacity int,
+) error {
+	if offerRiderID != riderID {
+		return domain.NewAppError(http.StatusForbidden, domain.ErrCodeForbidden, "offer does not belong to rider")
+	}
+	if offerStatus != string(domain.OfferStatusPending) || !expiresAt.After(dbNow) {
+		if h.metrics != nil {
+			h.metrics.Accept409Expired.Add(1)
+		}
+		return domain.NewAppError(http.StatusConflict, domain.ErrCodeOfferExpired, "dispatch offer has expired or is no longer pending")
+	}
+	if orderStatus != string(domain.OrderStatusReady) || assignedTo != nil {
+		if h.metrics != nil {
+			h.metrics.Accept409Assigned.Add(1)
+		}
+		return domain.NewAppError(http.StatusConflict, domain.ErrCodeOrderAlreadyAssigned, "order is already assigned or no longer ready")
+	}
+	if activeOrders >= capacity {
+		if h.metrics != nil {
+			h.metrics.Accept409Capacity.Add(1)
+		}
+		return domain.NewAppError(http.StatusConflict, domain.ErrCodeRiderAtCapacity, "rider has reached maximum active order capacity")
+	}
+	return nil
 }
 
 func (h *Handler) authorizeRider(authHeader, rawRiderID string) (auth.Claims, uuid.UUID, error) {
