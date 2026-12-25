@@ -3,6 +3,7 @@ package dispatch_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -11,6 +12,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
@@ -243,4 +246,161 @@ func TestDispatchOrderWorker_SpilloverCapacityGuardAndEventSeq(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, timeoutJobs, "must schedule OfferTimeoutArgs atomically")
 	require.Equal(t, int64(1), env.metrics.OffersCreated.Load())
+}
+
+func TestOfferTimeoutWorker_EarlyFireSnoozeAndExpiryCooldown(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	t.Cleanup(func() { assertNoGoroutineLeaks(t) })
+
+	env := setupTestEnv(t)
+
+	custID := seedUser(t, env, domain.RoleCustomer, "Cust")
+	restID := seedRestaurant(t, env, 26.9124, 75.7873)
+	riderID := seedRider(t, env, 2, 0, 26.9124, 75.7873, true)
+	orderID := seedReadyOrder(t, env, custID, restID, 26.9200, 75.7900)
+
+	// Early fire returns river.JobSnooze and keeps the offer PENDING.
+	offerID := uuid.New()
+	_, err := env.pools.API.Exec(context.Background(), `
+		INSERT INTO dispatch_offers (id, order_id, rider_id, attempt, status, is_batched, expires_at)
+		VALUES ($1, $2, $3, 1, 'PENDING', false, clock_timestamp() + INTERVAL '10 seconds')
+	`, offerID, orderID, riderID)
+	require.NoError(t, err)
+
+	workErr := env.timeoutW.Work(context.Background(), &river.Job[jobs.OfferTimeoutArgs]{
+		JobRow: &rivertype.JobRow{ID: 1},
+		Args:   jobs.OfferTimeoutArgs{OfferID: offerID, OrderID: orderID, Attempt: 1},
+	})
+	_, isSnooze := errors.AsType[*rivertype.JobSnoozeError](workErr)
+	require.True(t, isSnooze, "early-fire timeout worker must return JobSnooze, got %v", workErr)
+
+	var status string
+	err = env.pools.API.QueryRow(context.Background(), "SELECT status FROM dispatch_offers WHERE id = $1", offerID).Scan(&status)
+	require.NoError(t, err)
+	require.Equal(t, string(domain.OfferStatusPending), status)
+
+	// Expired offer triggers OfferTimeoutWorker: mark EXPIRED, bump event_seq, enqueue Attempt+1, set cooldown.
+	_, err = env.pools.API.Exec(context.Background(),
+		"UPDATE dispatch_offers SET created_at = clock_timestamp() - INTERVAL '31 seconds', expires_at = clock_timestamp() - INTERVAL '1 second' WHERE id = $1",
+		offerID,
+	)
+	require.NoError(t, err)
+
+	stopRiver := startRiver(t, env)
+	defer stopRiver()
+
+	_, err = env.riverClient.Insert(context.Background(), jobs.OfferTimeoutArgs{
+		OfferID: offerID,
+		OrderID: orderID,
+		Attempt: 1,
+	}, nil)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		var st string
+		if qErr := env.pools.API.QueryRow(context.Background(), "SELECT status FROM dispatch_offers WHERE id = $1", offerID).Scan(&st); qErr != nil {
+			return false
+		}
+		return st == string(domain.OfferStatusExpired) && env.metrics.OffersExpired.Load() >= 1
+	}, 5*time.Second, 25*time.Millisecond)
+
+	var eventSeq int
+	err = env.pools.API.QueryRow(t.Context(), "SELECT event_seq FROM orders WHERE id = $1", orderID).Scan(&eventSeq)
+	require.NoError(t, err)
+	require.Equal(t, 3, eventSeq)
+
+	cooldownTTL, err := env.redis.TTL(t.Context(), domain.RiderCooldownKey(riderID)).Result()
+	require.NoError(t, err)
+	require.Greater(t, cooldownTTL, 50*time.Second, "expired offer must set 60s rider cooldown in Redis")
+	require.LessOrEqual(t, cooldownTTL, 60*time.Second, "expired offer cooldown must not exceed 60s")
+	require.Equal(t, int64(1), env.metrics.OffersExpired.Load())
+
+	var redispatchCount int
+	err = env.pools.API.QueryRow(t.Context(), "SELECT COUNT(*) FROM river_job WHERE kind = 'dispatch_order'").Scan(&redispatchCount)
+	require.NoError(t, err)
+	require.Equal(t, 1, redispatchCount)
+}
+
+func TestSweepStaleOffersWorker_RecoversStaleOffers(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	t.Cleanup(func() { assertNoGoroutineLeaks(t) })
+
+	env := setupTestEnv(t)
+
+	custID := seedUser(t, env, domain.RoleCustomer, "Cust")
+	restID := seedRestaurant(t, env, 26.9124, 75.7873)
+	riderID := seedRider(t, env, 2, 0, 26.9124, 75.7873, true)
+	orderID := seedReadyOrder(t, env, custID, restID, 26.9200, 75.7900)
+
+	offerID := uuid.New()
+	_, err := env.pools.API.Exec(context.Background(), `
+		INSERT INTO dispatch_offers (id, order_id, rider_id, attempt, status, is_batched, expires_at, created_at)
+		VALUES ($1, $2, $3, 1, 'PENDING', false, clock_timestamp() - INTERVAL '10 seconds', clock_timestamp() - INTERVAL '40 seconds')
+	`, offerID, orderID, riderID)
+	require.NoError(t, err)
+
+	stopRiver := startRiver(t, env)
+	defer stopRiver()
+
+	_, err = env.riverClient.Insert(context.Background(), jobs.SweepStaleOffersArgs{}, nil)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		var st string
+		if qErr := env.pools.API.QueryRow(t.Context(), "SELECT status FROM dispatch_offers WHERE id = $1", offerID).Scan(&st); qErr != nil {
+			return false
+		}
+		return st == string(domain.OfferStatusExpired) && env.metrics.OffersExpired.Load() >= 1
+	}, 5*time.Second, 25*time.Millisecond)
+
+	var eventSeq int
+	require.NoError(t, env.pools.API.QueryRow(t.Context(), "SELECT event_seq FROM orders WHERE id = $1", orderID).Scan(&eventSeq))
+	require.Equal(t, 3, eventSeq)
+
+	cooldownTTL, err := env.redis.TTL(t.Context(), domain.RiderCooldownKey(riderID)).Result()
+	require.NoError(t, err)
+	require.Greater(t, cooldownTTL, 50*time.Second, "swept stale offer must set 60s rider cooldown in Redis")
+	require.LessOrEqual(t, cooldownTTL, 60*time.Second)
+
+	var redispatchCount int
+	require.NoError(t, env.pools.API.QueryRow(t.Context(), "SELECT COUNT(*) FROM river_job WHERE kind = 'dispatch_order'").Scan(&redispatchCount))
+	require.Equal(t, 1, redispatchCount)
+	require.Equal(t, int64(1), env.metrics.OffersExpired.Load())
+}
+
+func TestDispatchOrderWorker_DBTriedRiderDemotionAcrossRedisRestart(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	t.Cleanup(func() { assertNoGoroutineLeaks(t) })
+
+	env := setupTestEnv(t)
+
+	custID := seedUser(t, env, domain.RoleCustomer, "Cust")
+	restID := seedRestaurant(t, env, 26.9124, 75.7873)
+
+	// Rider 1 is closer, Rider 2 is farther.
+	rider1 := seedRider(t, env, 2, 0, 26.9124, 75.7873, true)
+	rider2 := seedRider(t, env, 2, 0, 26.9250, 75.7873, true)
+	orderID := seedReadyOrder(t, env, custID, restID, 26.9300, 75.7950)
+
+	// Rider 1 already had an EXPIRED offer in DB, and Redis has NO cooldown key (simulating restart).
+	_, err := env.pools.API.Exec(context.Background(), `
+		INSERT INTO dispatch_offers (id, order_id, rider_id, attempt, status, is_batched, expires_at, responded_at, created_at)
+		VALUES ($1, $2, $3, 1, 'EXPIRED', false, clock_timestamp() - INTERVAL '30 seconds', clock_timestamp(), clock_timestamp() - INTERVAL '60 seconds')
+	`, uuid.New(), orderID, rider1)
+	require.NoError(t, err)
+
+	stopRiver := startRiver(t, env)
+	defer stopRiver()
+
+	_, err = env.riverClient.Insert(context.Background(), jobs.DispatchOrderArgs{OrderID: orderID, Attempt: 2}, nil)
+	require.NoError(t, err)
+
+	var offeredRider uuid.UUID
+	require.Eventually(t, func() bool {
+		return env.pools.API.QueryRow(context.Background(),
+			"SELECT rider_id FROM dispatch_offers WHERE order_id = $1 AND status = 'PENDING'",
+			orderID,
+		).Scan(&offeredRider) == nil
+	}, 5*time.Second, 25*time.Millisecond)
+	require.Equal(t, rider2, offeredRider, "DB tried-rider history must demote rider1 behind untried rider2")
 }
