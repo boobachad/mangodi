@@ -404,3 +404,111 @@ func TestDispatchOrderWorker_DBTriedRiderDemotionAcrossRedisRestart(t *testing.T
 	}, 5*time.Second, 25*time.Millisecond)
 	require.Equal(t, rider2, offeredRider, "DB tried-rider history must demote rider1 behind untried rider2")
 }
+
+func TestDispatchOrderWorker_SurgeRadiusReaches25KM(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	t.Cleanup(func() { assertNoGoroutineLeaks(t) })
+
+	env := setupTestEnv(t)
+
+	custID := seedUser(t, env, domain.RoleCustomer, "Cust")
+	rest1 := seedRestaurant(t, env, 26.9124, 75.7873)
+
+	// Surge radius test: rider is ~12km away (outside 3/6/10km, inside 25km).
+	farRider := seedRider(t, env, 2, 0, 27.0200, 75.7873, true)
+	surgeOrder := seedReadyOrder(t, env, custID, rest1, 26.9200, 75.7900)
+
+	stopRiver := startRiver(t, env)
+	defer stopRiver()
+
+	_, err := env.riverClient.Insert(t.Context(), jobs.DispatchOrderArgs{OrderID: surgeOrder, Attempt: 1}, nil)
+	require.NoError(t, err)
+
+	var offeredRider uuid.UUID
+	require.Eventually(t, func() bool {
+		return env.pools.API.QueryRow(t.Context(),
+			"SELECT rider_id FROM dispatch_offers WHERE order_id = $1 AND status = 'PENDING'",
+			surgeOrder,
+		).Scan(&offeredRider) == nil
+	}, 5*time.Second, 25*time.Millisecond)
+	require.Equal(t, farRider, offeredRider, "surge radius expansion must reach 25 km")
+}
+
+func TestDispatchOrderWorker_GreedyTwoOrderBatching(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	t.Cleanup(func() { assertNoGoroutineLeaks(t) })
+
+	env := setupTestEnv(t)
+
+	custID := seedUser(t, env, domain.RoleCustomer, "Cust")
+	rest1 := seedRestaurant(t, env, 26.9124, 75.7873)
+
+	// Greedy 2-order batching test: partially-loaded rider with O1 near P2 and low detour.
+	batchRider := seedRider(t, env, 2, 1, 26.9125, 75.7874, true)
+	_, err := env.pools.API.Exec(t.Context(), `
+		INSERT INTO orders (id, customer_id, restaurant_id, rider_id, status, payment_status, total_scaled, items, dropoff_lat, dropoff_lng, event_seq, paid_at, ready_at, assigned_at)
+		VALUES ($1, $2, $3, $4, 'READY', 'PAID', 20000, '[]'::jsonb, 26.9400, 75.7873, 3, clock_timestamp(), clock_timestamp(), clock_timestamp())
+	`, uuid.New(), custID, rest1, batchRider)
+	require.NoError(t, err)
+
+	// O2 pickup is ~200m from P1, dropoff is along the exact same ~3km corridor (detour <= 300s and <= 25% including 120s handover).
+	rest2 := seedRestaurant(t, env, 26.9140, 75.7873)
+	batchOrder := seedReadyOrder(t, env, custID, rest2, 26.9420, 75.7873)
+
+	stopRiver := startRiver(t, env)
+	defer stopRiver()
+
+	_, err = env.riverClient.Insert(t.Context(), jobs.DispatchOrderArgs{OrderID: batchOrder, Attempt: 1}, nil)
+	require.NoError(t, err)
+
+	var offeredRider uuid.UUID
+	var isBatched bool
+	require.Eventually(t, func() bool {
+		return env.pools.API.QueryRow(t.Context(),
+			"SELECT rider_id, is_batched FROM dispatch_offers WHERE order_id = $1 AND status = 'PENDING'",
+			batchOrder,
+		).Scan(&offeredRider, &isBatched) == nil
+	}, 5*time.Second, 25*time.Millisecond)
+	require.Equal(t, batchRider, offeredRider)
+	require.True(t, isBatched, "partially-loaded rider within 1km pickup and <=300s detour must be batched")
+}
+
+func TestDispatchOrderWorker_ExpandsRadiusWhenNearRiderHasPendingOffer(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	t.Cleanup(func() { assertNoGoroutineLeaks(t) })
+
+	env := setupTestEnv(t)
+
+	custID := seedUser(t, env, domain.RoleCustomer, "Cust")
+	restID := seedRestaurant(t, env, 26.9124, 75.7873)
+
+	// Rider 1 is inside 3km but already holds a PENDING offer for another order.
+	nearBusyRider := seedRider(t, env, 2, 0, 26.9125, 75.7874, true)
+	otherOrder := seedReadyOrder(t, env, custID, restID, 26.9200, 75.7900)
+	_, err := env.pools.API.Exec(context.Background(), `
+		INSERT INTO dispatch_offers (id, order_id, rider_id, attempt, status, is_batched, expires_at)
+		VALUES ($1, $2, $3, 1, 'PENDING', false, clock_timestamp() + INTERVAL '30 seconds')
+	`, uuid.New(), otherOrder, nearBusyRider)
+	require.NoError(t, err)
+
+	// Rider 2 is ~5km away (outside 3km, inside 6km) and completely free.
+	farFreeRider := seedRider(t, env, 2, 0, 26.9574, 75.7873, true)
+	targetOrder := seedReadyOrder(t, env, custID, restID, 26.9250, 75.7950)
+
+	stopRiver := startRiver(t, env)
+	defer stopRiver()
+
+	_, err = env.riverClient.Insert(context.Background(), jobs.DispatchOrderArgs{OrderID: targetOrder, Attempt: 1}, nil)
+	require.NoError(t, err)
+
+	var offeredRider uuid.UUID
+	var attempt int
+	require.Eventually(t, func() bool {
+		return env.pools.API.QueryRow(context.Background(),
+			"SELECT rider_id, attempt FROM dispatch_offers WHERE order_id = $1 AND status = 'PENDING'",
+			targetOrder,
+		).Scan(&offeredRider, &attempt) == nil
+	}, 2*time.Second, 25*time.Millisecond, "must expand past 3km on attempt 1 when near rider already has a PENDING offer")
+	require.Equal(t, farFreeRider, offeredRider)
+	require.Equal(t, 1, attempt)
+}
