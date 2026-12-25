@@ -137,6 +137,15 @@ func prioritizeOrders(
 	return ranked
 }
 
+func computeZoneSupplySlots(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	locator domain.RiderLocator,
+	zoneDemand map[zoneCell]int,
+) map[zoneCell]int {
+	return computeZoneSupplySlotsWithLogger(ctx, pool, locator, zoneDemand, nil)
+}
+
 func computeZoneSupplySlotsWithLogger(
 	ctx context.Context,
 	pool *pgxpool.Pool,
