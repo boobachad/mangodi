@@ -11,8 +11,13 @@ const (
 	RedisKeyRidersGeo            = "riders:geo"
 	RedisKeyRidersSeen           = "riders:seen"
 	RedisKeyRidersClientTS       = "riders:client_ts"
+	RedisKeyRidersCooldownPrefix = "riders:cooldown:"
 	RedisChannelOrderTrackPrefix = "order:track:"
 )
+
+func RiderCooldownKey(riderID uuid.UUID) string {
+	return RedisKeyRidersCooldownPrefix + riderID.String()
+}
 
 func OrderTrackChannel(orderID uuid.UUID) string {
 	return RedisChannelOrderTrackPrefix + orderID.String()
@@ -40,6 +45,13 @@ type RiderLocator interface {
 	GetRiderLocation(ctx context.Context, riderID uuid.UUID) (*Coords, error)
 	IsRiderOnline(ctx context.Context, riderID uuid.UUID) (bool, error)
 	CountOnlineRiders(ctx context.Context) (int64, error)
+}
+
+// BatchPruneLocator lets dispatch workers prune stale riders once per job
+// instead of on every radius or zone search.
+type BatchPruneLocator interface {
+	PruneStaleRiders(ctx context.Context) (int64, error)
+	FindNearbyOnlineNoPrune(ctx context.Context, lat, lng, radiusKM float64) ([]NearbyRider, error)
 }
 
 type EventPublisher interface {

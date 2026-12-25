@@ -76,6 +76,23 @@ func (p PaymentStatus) Valid() bool {
 	return false
 }
 
+type OfferStatus string
+
+const (
+	OfferStatusPending  OfferStatus = "PENDING"
+	OfferStatusAccepted OfferStatus = "ACCEPTED"
+	OfferStatusExpired  OfferStatus = "EXPIRED"
+	OfferStatusRejected OfferStatus = "REJECTED"
+)
+
+func (o OfferStatus) Valid() bool {
+	switch o {
+	case OfferStatusPending, OfferStatusAccepted, OfferStatusExpired, OfferStatusRejected:
+		return true
+	}
+	return false
+}
+
 type TrackEventKind string
 
 const (
