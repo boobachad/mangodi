@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/boobachad/mangodi/internal/db"
 	"github.com/boobachad/mangodi/internal/domain"
 )
 
@@ -25,6 +26,7 @@ type OrderSnapshot struct {
 	RestCoords     domain.Coords
 	AvgPrepSeconds int
 	CreatedAt      time.Time
+	RouteStops     []domain.RouteStop
 }
 
 type StoredEvent struct {
@@ -68,6 +70,9 @@ func (s *pgOrderStore) LoadOrderSnapshot(ctx context.Context, orderID uuid.UUID)
 		return OrderSnapshot{}, fmt.Errorf("load order snapshot: %w", err)
 	}
 	snap.Status = domain.OrderStatus(statusStr)
+	if snap.RiderID != nil && isActiveTrackingStatus(snap.Status) {
+		snap.RouteStops, _ = db.LoadRiderRouteStops(ctx, s.pool, *snap.RiderID)
+	}
 	return snap, nil
 }
 

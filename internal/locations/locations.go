@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/boobachad/mangodi/internal/db"
 	"github.com/boobachad/mangodi/internal/domain"
 )
 
@@ -213,17 +214,18 @@ func (s *Service) publishActiveOrderTicks(ctx context.Context, riderID uuid.UUID
 		return
 	}
 
+	stops, _ := db.LoadRiderRouteStops(ctx, s.pool, riderID)
 	now := time.Now().UTC()
 	for _, rec := range active {
 		locCopy := riderLoc
-		eta := domain.CalculateETA(domain.ETAInput{
+		eta := domain.CalculateBatchedETA(domain.ETAInput{
 			Status:               rec.status,
 			HasRider:             true,
 			RemainingPrepSeconds: 0,
 			Restaurant:           rec.restCoords,
 			Dropoff:              rec.dropoff,
 			Rider:                &locCopy,
-		})
+		}, stops, rec.orderID)
 		ev := domain.TrackEvent{
 			Kind:          domain.TrackEventKindLocationTick,
 			OrderSeq:      0,

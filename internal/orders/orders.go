@@ -404,18 +404,22 @@ func (h *Handler) loadOrderWithRestaurant(ctx context.Context, orderID uuid.UUID
 }
 
 func (h *Handler) buildOrderDetail(ctx context.Context, row orderWithRestaurant) OrderDetail {
-	return h.buildOrderDetailWithLoc(row, h.fetchRiderLocation(ctx, row.Status, row.RiderID))
+	return h.buildOrderDetailWithLoc(ctx, row, h.fetchRiderLocation(ctx, row.Status, row.RiderID))
 }
 
-func (h *Handler) buildOrderDetailWithLoc(row orderWithRestaurant, riderLoc *domain.Coords) OrderDetail {
-	eta := domain.CalculateETA(domain.ETAInput{
+func (h *Handler) buildOrderDetailWithLoc(ctx context.Context, row orderWithRestaurant, riderLoc *domain.Coords) OrderDetail {
+	var stops []domain.RouteStop
+	if row.RiderID != nil && (row.Status == domain.OrderStatusReady || row.Status == domain.OrderStatusPickedUp) {
+		stops, _ = db.LoadRiderRouteStops(ctx, h.deps.Pool, *row.RiderID)
+	}
+	eta := domain.CalculateBatchedETA(domain.ETAInput{
 		Status:               row.Status,
 		HasRider:             row.RiderID != nil,
 		RemainingPrepSeconds: remainingPrep(row),
 		Restaurant:           row.RestCoords,
 		Dropoff:              row.Dropoff,
 		Rider:                riderLoc,
-	})
+	}, stops, row.ID)
 	return OrderDetail{
 		ID:            row.ID,
 		Status:        row.Status,

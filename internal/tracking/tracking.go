@@ -562,14 +562,14 @@ func (h *Handler) fetchRiderLocation(ctx context.Context, status domain.OrderSta
 
 func computeSnapshotETA(snap OrderSnapshot, riderLoc *domain.Coords) int {
 	remaining := domain.RemainingPrepSeconds(snap.Status, snap.AvgPrepSeconds, snap.CreatedAt, time.Now())
-	return domain.CalculateETA(domain.ETAInput{
+	return domain.CalculateBatchedETA(domain.ETAInput{
 		Status:               snap.Status,
 		HasRider:             snap.RiderID != nil,
 		RemainingPrepSeconds: remaining,
 		Restaurant:           snap.RestCoords,
 		Dropoff:              snap.Dropoff,
 		Rider:                riderLoc,
-	})
+	}, snap.RouteStops, snap.ID)
 }
 
 func eventTypeToStatus(eventType string, fallback domain.OrderStatus) domain.OrderStatus {

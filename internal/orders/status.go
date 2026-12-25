@@ -60,7 +60,7 @@ func (h *Handler) handleUpdateStatus(ctx context.Context, input *UpdateStatusInp
 	if riderLoc == nil {
 		riderLoc = h.fetchRiderLocation(ctx, updated.Status, updated.RiderID)
 	}
-	detail := h.buildOrderDetailWithLoc(updated, riderLoc)
+	detail := h.buildOrderDetailWithLoc(ctx, updated, riderLoc)
 	h.publishStateEventWithLoc(ctx, updated, detail.ETASeconds, eventType, riderLoc)
 	return &OrderDetailOutput{Body: detail}, nil
 }
@@ -311,13 +311,17 @@ func (h *Handler) applyPickupSideEffect(ctx context.Context, tx pgx.Tx, row *ord
 	if _, err := tx.Exec(ctx, `SELECT id FROM riders WHERE id = $1 FOR NO KEY UPDATE`, *row.RiderID); err != nil {
 		return 0, fmt.Errorf("lock rider on pickup: %w", err)
 	}
-	return domain.CalculateETA(domain.ETAInput{
+	stops, err := db.AdvanceRiderRouteOnPickup(ctx, tx, *row.RiderID, row.ID)
+	if err != nil {
+		return 0, err
+	}
+	return domain.CalculateBatchedETA(domain.ETAInput{
 		Status:     domain.OrderStatusPickedUp,
 		HasRider:   true,
 		Restaurant: row.RestCoords,
 		Dropoff:    row.Dropoff,
 		Rider:      riderLoc,
-	}), nil
+	}, stops, row.ID), nil
 }
 
 func (h *Handler) applyRiderAndOfferSideEffects(ctx context.Context, tx pgx.Tx, row *orderWithRestaurant, target domain.OrderStatus, pickupRiderLoc *domain.Coords) (int, error) {
@@ -332,7 +336,7 @@ func (h *Handler) applyRiderAndOfferSideEffects(ctx context.Context, tx pgx.Tx, 
 
 	// Strict global lock order: orders (already locked) -> riders -> dispatch_offers.
 	if (target == domain.OrderStatusDelivered || target == domain.OrderStatusCancelled) && row.RiderID != nil {
-		if err := releaseRiderOnOrderClose(ctx, tx, *row.RiderID); err != nil {
+		if err := releaseRiderOnOrderClose(ctx, tx, *row.RiderID, row.ID); err != nil {
 			return 0, err
 		}
 	}
@@ -451,7 +455,7 @@ func (h *Handler) publishStateEventWithLoc(ctx context.Context, row orderWithRes
 	}
 }
 
-func releaseRiderOnOrderClose(ctx context.Context, tx pgx.Tx, riderID uuid.UUID) error {
+func releaseRiderOnOrderClose(ctx context.Context, tx pgx.Tx, riderID, orderID uuid.UUID) error {
 	if _, err := tx.Exec(ctx, `SELECT id FROM riders WHERE id = $1 FOR NO KEY UPDATE`, riderID); err != nil {
 		return fmt.Errorf("lock rider: %w", err)
 	}
@@ -462,5 +466,5 @@ func releaseRiderOnOrderClose(ctx context.Context, tx pgx.Tx, riderID uuid.UUID)
 	if ct.RowsAffected() != 1 {
 		return fmt.Errorf("decrement rider active_orders: expected 1 row updated for rider %s, got %d", riderID.String(), ct.RowsAffected())
 	}
-	return nil
+	return db.CollapseRiderRouteOnClose(ctx, tx, riderID, orderID)
 }
