@@ -374,3 +374,59 @@ func (w *DispatchOrderWorker) tryDispatchPriorityOrder(
 	}
 	return created, nil
 }
+
+type DispatchFreedSlotWorker struct {
+	river.WorkerDefaults[jobs.DispatchFreedSlotArgs]
+
+	dispatchW *DispatchOrderWorker
+}
+
+func NewDispatchFreedSlotWorker(
+	pool *pgxpool.Pool,
+	rdb *redis.Client,
+	locator domain.RiderLocator,
+	metrics *telemetry.Metrics,
+	logger *slog.Logger,
+) *DispatchFreedSlotWorker {
+	return &DispatchFreedSlotWorker{
+		dispatchW: NewDispatchOrderWorker(pool, rdb, locator, metrics, logger),
+	}
+}
+
+func (w *DispatchFreedSlotWorker) SetRiverClient(c *river.Client[pgx.Tx]) {
+	w.dispatchW.SetRiverClient(c)
+}
+
+func (w *DispatchFreedSlotWorker) Work(ctx context.Context, job *river.Job[jobs.DispatchFreedSlotArgs]) error {
+	riverClient := resolveRiverClient(ctx, w.dispatchW.riverClient)
+
+	waiting, err := loadWaitingReadyOrders(ctx, w.dispatchW.pool)
+	if err != nil {
+		return err
+	}
+	ranked := prioritizeOrders(ctx, w.dispatchW.pool, w.dispatchW.locator, waiting, time.Now().UTC())
+	attempts := 0
+	for _, item := range ranked {
+		if attempts >= maxPriorityDispatchAttempts {
+			break
+		}
+		attempts++
+		created, dispErr := w.dispatchW.tryDispatchPriorityOrder(ctx, riverClient, item.ord)
+		if dispErr != nil {
+			if w.dispatchW.logger != nil {
+				w.dispatchW.logger.WarnContext(ctx, "freed-slot dispatch failed",
+					slog.String("order_id", item.ord.orderID.String()),
+					slog.String("error", dispErr.Error()),
+				)
+			}
+			continue
+		}
+		if created {
+			if w.dispatchW.metrics != nil {
+				w.dispatchW.metrics.OffersCreated.Add(1)
+			}
+			break
+		}
+	}
+	return completeJobOnly(ctx, w.dispatchW.pool, job)
+}
