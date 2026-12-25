@@ -410,7 +410,15 @@ func (h *Handler) buildOrderDetail(ctx context.Context, row orderWithRestaurant)
 func (h *Handler) buildOrderDetailWithLoc(ctx context.Context, row orderWithRestaurant, riderLoc *domain.Coords) OrderDetail {
 	var stops []domain.RouteStop
 	if row.RiderID != nil && (row.Status == domain.OrderStatusReady || row.Status == domain.OrderStatusPickedUp) {
-		stops, _ = db.LoadRiderRouteStops(ctx, h.deps.Pool, *row.RiderID)
+		var stopsErr error
+		stops, stopsErr = db.LoadRiderRouteStops(ctx, h.deps.Pool, *row.RiderID)
+		if stopsErr != nil && h.deps.Logger != nil {
+			h.deps.Logger.WarnContext(ctx, "failed to load rider route stops",
+				slog.String("order_id", row.ID.String()),
+				slog.String("rider_id", row.RiderID.String()),
+				slog.String("error", stopsErr.Error()),
+			)
+		}
 	}
 	eta := domain.CalculateBatchedETA(domain.ETAInput{
 		Status:               row.Status,
