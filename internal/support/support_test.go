@@ -11,6 +11,10 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
+	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/document"
+	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -269,4 +273,154 @@ func TestClassifyDelayReasonUsesPromisedDeliveryAt(t *testing.T) {
 		Now:                    now,
 	})
 	require.Equal(t, domain.DelayReasonTransitDelay, reason)
+}
+
+type mockBedrockAPI struct {
+	calls []*bedrockruntime.ConverseInput
+}
+
+func (m *mockBedrockAPI) Converse(_ context.Context, params *bedrockruntime.ConverseInput, _ ...func(*bedrockruntime.Options)) (*bedrockruntime.ConverseOutput, error) {
+	m.calls = append(m.calls, params)
+	if len(m.calls) == 1 {
+		return &bedrockruntime.ConverseOutput{
+			Output: &types.ConverseOutputMemberMessage{
+				Value: types.Message{
+					Role: types.ConversationRoleAssistant,
+					Content: []types.ContentBlock{
+						&types.ContentBlockMemberToolUse{
+							Value: types.ToolUseBlock{
+								ToolUseId: aws.String("tu-1"),
+								Name:      aws.String("get_order_state"),
+								Input:     document.NewLazyDocument(map[string]any{}),
+							},
+						},
+					},
+				},
+			},
+		}, nil
+	}
+	return &bedrockruntime.ConverseOutput{
+		Output: &types.ConverseOutputMemberMessage{
+			Value: types.Message{
+				Role: types.ConversationRoleAssistant,
+				Content: []types.ContentBlock{
+					&types.ContentBlockMemberToolUse{
+						Value: types.ToolUseBlock{
+							ToolUseId: aws.String("tu-2"),
+							Name:      aws.String("submit_support_answer"),
+							Input: document.NewLazyDocument(map[string]any{
+								"reported_status":       "READY",
+								"reported_delay_reason": "NO_NEARBY_RIDERS",
+								"answer":                "Your order is READY and we are finding a nearby rider.",
+							}),
+						},
+					},
+				},
+			},
+		},
+	}, nil
+}
+
+func TestBedrockAdapter_ConverseTwoTurnAndNovaTemperature(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	t.Cleanup(func() { assertNoGoroutineLeaks(t) })
+
+	mockAPI := &mockBedrockAPI{}
+	client := support.NewBedrockClientWithAPI(mockAPI, "apac.amazon.nova-lite-v1:0", telemetry.NewLogger(io.Discard))
+	bundle := support.NewToolBundle(support.OrderSnapshot{
+		OrderID:       uuid.New(),
+		Status:        domain.OrderStatusReady,
+		PaymentStatus: domain.PaymentStatusPaid,
+		DelayReason:   domain.DelayReasonNoNearbyRiders,
+		ETASeconds:    720,
+	})
+
+	res, err := client.Ask(context.Background(), "Where is my order?", bundle)
+	require.NoError(t, err)
+	require.Len(t, mockAPI.calls, 2)
+
+	// Verify Nova temperature == 0.00001 (never 0.0) and ToolChoice rules.
+	require.InDelta(t, float32(0.00001), aws.ToFloat32(mockAPI.calls[0].InferenceConfig.Temperature), 1e-7)
+	_, isAny := mockAPI.calls[0].ToolConfig.ToolChoice.(*types.ToolChoiceMemberAny)
+	require.True(t, isAny, "Turn 1 must use ToolChoiceMemberAny")
+
+	toolChoice, isTool := mockAPI.calls[1].ToolConfig.ToolChoice.(*types.ToolChoiceMemberTool)
+	require.True(t, isTool, "Turn 2 must use ToolChoiceMemberTool")
+	require.Equal(t, "submit_support_answer", aws.ToString(toolChoice.Value.Name))
+
+	require.Equal(t, "READY", res.ReportedStatus)
+	require.Equal(t, "NO_NEARBY_RIDERS", res.ReportedDelayReason)
+	require.Contains(t, res.Answer, "READY")
+}
+
+func TestOpenAIAdapter_GroqRules(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	t.Cleanup(func() { assertNoGoroutineLeaks(t) })
+
+	bundle := support.NewToolBundle(support.OrderSnapshot{
+		OrderID:       uuid.New(),
+		Status:        domain.OrderStatusReady,
+		PaymentStatus: domain.PaymentStatusPaid,
+		DelayReason:   domain.DelayReasonNoNearbyRiders,
+		ETASeconds:    600,
+	})
+	logger := telemetry.NewLogger(io.Discard)
+
+	t.Run("groq executes 2-turn tool flow with include_reasoning false and tool_choice none on turn 2", func(t *testing.T) {
+		var captured [][]byte
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			captured = append(captured, body)
+			w.Header().Set("Content-Type", "application/json")
+			if len(captured) == 1 {
+				_, _ = w.Write([]byte(`{"model":"openai/gpt-oss-20b","choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_order_state","arguments":"{}"}}]}}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"model":"openai/gpt-oss-20b","choices":[{"message":{"role":"assistant","content":"Your order is READY and waiting for a rider."}}]}`))
+		}))
+		defer srv.Close()
+
+		c := support.NewOpenAIClient(support.OpenAIConfig{
+			Provider: support.ProviderGroq,
+			Endpoint: srv.URL,
+			APIKey:   "test-key",
+		}, logger)
+		res, err := c.Ask(context.Background(), "Where is my order?", bundle)
+		require.NoError(t, err)
+		require.Len(t, captured, 2)
+
+		var raw1, raw2 map[string]any
+		require.NoError(t, json.Unmarshal(captured[0], &raw1))
+		require.NoError(t, json.Unmarshal(captured[1], &raw2))
+		require.InDelta(t, 0.01, raw1["temperature"], 1e-6)
+		require.Equal(t, "low", raw1["reasoning_effort"])
+		require.Equal(t, false, raw1["include_reasoning"])
+		require.NotContains(t, raw1, "reasoning"+"_format")
+		require.Equal(t, "required", raw1["tool_choice"])
+		require.Equal(t, "none", raw2["tool_choice"])
+		require.Contains(t, res.Answer, "READY")
+	})
+
+	t.Run("groq fails over on 400 tool_use_failed", func(t *testing.T) {
+		var captured []byte
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			captured, _ = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":"tool_use_failed","message":"failed"}}`))
+		}))
+		defer srv.Close()
+
+		c := support.NewOpenAIClient(support.OpenAIConfig{
+			Provider: support.ProviderGroq,
+			Endpoint: srv.URL,
+			APIKey:   "test-key",
+		}, logger)
+		_, err := c.Ask(t.Context(), "Where is my order?", bundle)
+		require.ErrorContains(t, err, "provider status 400")
+		require.ErrorContains(t, err, "tool_use_failed")
+
+		var raw map[string]any
+		require.NoError(t, json.Unmarshal(captured, &raw))
+		require.Equal(t, false, raw["include_reasoning"])
+	})
 }
