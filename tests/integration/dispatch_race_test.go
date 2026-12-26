@@ -426,3 +426,156 @@ func TestForeignRiderOfferAcceptHijack(t *testing.T) {
 	require.Equal(t, riderA.ID, finalAssignedRider)
 	require.Equal(t, 1, finalActiveOrders)
 }
+
+func TestHighConcurrencyDispatchAndPruneVsPingRace(t *testing.T) {
+	stack := startStack(t, stackOpts{startRiver: false})
+	defer stack.closeAndAssertNoLeaks(t)
+
+	actors := stack.seedActors(t, 100, 10, 50, 2, 12.9716, 77.5946)
+	nowMs := time.Now().UnixMilli()
+	for i, r := range actors.Riders {
+		_, err := stack.locSvc.IngestLocation(t.Context(), r.ID, domain.Coords{
+			Lat: 12.9716 + float64(i%10)*0.001,
+			Lng: 77.5946 + float64(i/10)*0.001,
+		}, true, nowMs)
+		require.NoError(t, err)
+	}
+
+	orderIDs := seedReadyOrdersBulk(t, stack, actors, 300)
+	offerPairs := seedPendingOffersRoundRobin(t, stack, orderIDs, actors)
+	acceptOffersConcurrently(t, stack, offerPairs, actors)
+	assertZeroDispatchViolations(t, stack)
+
+	runPruneVsPingRace(t, stack, actors)
+}
+
+type offerAcceptPair struct {
+	offerID  uuid.UUID
+	riderIdx int
+}
+
+func seedReadyOrdersBulk(t *testing.T, stack *integrationStack, actors seededActorsResp, count int) []uuid.UUID {
+	t.Helper()
+	ids := make([]uuid.UUID, count)
+	for i := range count {
+		ids[i] = uuid.New()
+		_, err := stack.pools.API.Exec(t.Context(), `
+			INSERT INTO orders (id, customer_id, restaurant_id, status, payment_status, total_scaled, items, dropoff_lat, dropoff_lng, event_seq, paid_at, ready_at)
+			VALUES ($1, $2, $3, 'READY', 'PAID', 15000, '[]'::jsonb, $4, $5, 3, clock_timestamp(), clock_timestamp())
+		`, ids[i], actors.Customers[i%len(actors.Customers)].ID, actors.Restaurants[i%len(actors.Restaurants)].ID,
+			12.9800+float64(i%20)*0.0005, 77.6000+float64(i%15)*0.0005)
+		require.NoError(t, err)
+	}
+	return ids
+}
+
+func seedPendingOffersRoundRobin(t *testing.T, stack *integrationStack, orderIDs []uuid.UUID, actors seededActorsResp) []offerAcceptPair {
+	t.Helper()
+	pairs := make([]offerAcceptPair, 0, len(actors.Riders))
+	for i := range len(actors.Riders) {
+		offerID := uuid.New()
+		_, err := stack.pools.API.Exec(t.Context(), `
+			INSERT INTO dispatch_offers (id, order_id, rider_id, attempt, status, is_batched, expires_at)
+			VALUES ($1, $2, $3, 1, 'PENDING', false, clock_timestamp() + INTERVAL '60 seconds')
+		`, offerID, orderIDs[i], actors.Riders[i].ID)
+		require.NoError(t, err)
+		pairs = append(pairs, offerAcceptPair{offerID: offerID, riderIdx: i})
+	}
+	return pairs
+}
+
+func acceptOffersConcurrently(t *testing.T, stack *integrationStack, pairs []offerAcceptPair, actors seededActorsResp) {
+	t.Helper()
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, pair := range pairs {
+		for range 3 {
+			wg.Add(1)
+			go func(p offerAcceptPair) {
+				defer wg.Done()
+				<-start
+				r := actors.Riders[p.riderIdx]
+				code, _, _, err := stack.doJSONErr(t.Context(), http.MethodPost,
+					fmt.Sprintf("/api/riders/%s/offers/%s/accept", r.ID, p.offerID), r.Token, nil, nil)
+				assert.NoError(t, err)
+				assert.Contains(t, []int{http.StatusOK, http.StatusConflict}, code)
+			}(pair)
+		}
+	}
+	close(start)
+	wg.Wait()
+}
+
+func assertZeroDispatchViolations(t *testing.T, stack *integrationStack) {
+	t.Helper()
+	var doubleAssigned, capViolations, acceptedCount int
+	require.NoError(t, stack.pools.API.QueryRow(t.Context(), `
+		SELECT COUNT(*) FROM (
+			SELECT order_id FROM dispatch_offers WHERE status = 'ACCEPTED' GROUP BY order_id HAVING COUNT(*) > 1
+		) dup
+	`).Scan(&doubleAssigned))
+	require.NoError(t, stack.pools.API.QueryRow(t.Context(), `
+		SELECT COUNT(*) FROM riders WHERE active_orders > capacity OR active_orders < 0
+	`).Scan(&capViolations))
+	require.NoError(t, stack.pools.API.QueryRow(t.Context(), `
+		SELECT COUNT(*) FROM dispatch_offers WHERE status = 'ACCEPTED'
+	`).Scan(&acceptedCount))
+	require.Equal(t, 0, doubleAssigned, "must have zero double-assigned orders")
+	require.Equal(t, 0, capViolations, "must have zero rider capacity violations")
+	require.Equal(t, 100, acceptedCount, "each of the 100 pending offers must be accepted exactly once")
+}
+
+func runPruneVsPingRace(t *testing.T, stack *integrationStack, actors seededActorsResp) {
+	t.Helper()
+	srvTime, err := stack.redis.Time(t.Context()).Result()
+	require.NoError(t, err)
+	for i := range 50 {
+		riderKey := actors.Riders[i].ID.String()
+		require.NoError(t, stack.redis.ZAdd(t.Context(), domain.RedisKeyRidersSeen, redis.Z{
+			Score:  float64(srvTime.Unix() - 120),
+			Member: riderKey,
+		}).Err())
+		require.NoError(t, stack.redis.HSet(t.Context(), domain.RedisKeyRidersClientTS, riderKey, srvTime.UnixMilli()-120000).Err())
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			<-start
+			_, pruneErr := stack.locSvc.PruneStaleRiders(t.Context())
+			assert.NoError(t, pruneErr)
+		})
+	}
+	nowMs := time.Now().UnixMilli()
+	for i := 50; i < 100; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			_, pingErr := stack.locSvc.IngestLocation(t.Context(), actors.Riders[idx].ID, domain.Coords{
+				Lat: 12.9750,
+				Lng: 77.5980,
+			}, true, nowMs+int64(idx))
+			assert.NoError(t, pingErr)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i := range 50 {
+		riderKey := actors.Riders[i].ID.String()
+		_, seenErr := stack.redis.ZScore(t.Context(), domain.RedisKeyRidersSeen, riderKey).Result()
+		require.ErrorIs(t, seenErr, redis.Nil, "stale rider %d must be pruned from riders:seen", i)
+		_, geoErr := stack.redis.ZScore(t.Context(), domain.RedisKeyRidersGeo, riderKey).Result()
+		require.ErrorIs(t, geoErr, redis.Nil, "stale rider %d must be pruned from riders:geo", i)
+		exists, tsErr := stack.redis.HExists(t.Context(), domain.RedisKeyRidersClientTS, riderKey).Result()
+		require.NoError(t, tsErr)
+		require.False(t, exists, "stale rider %d must be pruned from riders:client_ts", i)
+	}
+	for i := 50; i < 100; i++ {
+		online, err := stack.locSvc.IsRiderOnline(t.Context(), actors.Riders[i].ID)
+		require.NoError(t, err)
+		require.True(t, online, "fresh rider %d must not be lost during concurrent prune", i)
+	}
+}
