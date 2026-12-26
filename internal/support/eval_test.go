@@ -435,6 +435,158 @@ func TestSupportEval(t *testing.T) {
 		return rec.Code, out.Provider, out.DelayReason
 	})
 
+	record(16, "Groq_400ToolUseFailed_DeterministicFallback", func(t *testing.T) (int, string, string) {
+		groqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":"tool_use_failed","message":"failed to call a function"}}`))
+		}))
+		defer groqSrv.Close()
+
+		metrics := telemetry.NewMetrics()
+		groqClient := support.NewOpenAIClient(support.OpenAIConfig{Provider: support.ProviderGroq, Endpoint: groqSrv.URL, APIKey: "k1"}, nil)
+
+		rec, out := callSupportAsk(t, env, []support.ChatClient{groqClient}, metrics, actors.customerTok, map[string]any{
+			"order_id": onTrackOrder.String(),
+			"question": "Where is my order?",
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "deterministic", out.Provider)
+		require.Equal(t, int64(1), metrics.SupportFallbackCount.Load())
+		return rec.Code, out.Provider, out.DelayReason
+	})
+
+	record(17, "Groq_Turn1Required_Turn2ToolChoiceNone", func(t *testing.T) (int, string, string) {
+		var turn atomic.Int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, err := io.ReadAll(r.Body)
+			assert.NoError(t, err)
+			var reqMap map[string]any
+			assert.NoError(t, json.Unmarshal(raw, &reqMap))
+
+			n := turn.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				assert.Equal(t, "required", reqMap["tool_choice"])
+				assert.Contains(t, reqMap, "tools")
+				_, _ = w.Write([]byte(`{"model":"openai/gpt-oss-20b","choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call_q2","type":"function","function":{"name":"get_order_state","arguments":"{}"}}]}}]}`))
+				return
+			}
+			assert.Equal(t, "none", reqMap["tool_choice"])
+			assert.Contains(t, string(raw), `"role":"tool"`)
+			_, _ = w.Write([]byte(`{"model":"openai/gpt-oss-20b","choices":[{"message":{"role":"assistant","content":"Your order is ACCEPTED and on track."}}]}`))
+		}))
+		defer ts.Close()
+
+		client := support.NewOpenAIClient(support.OpenAIConfig{
+			Provider: support.ProviderGroq,
+			Endpoint: ts.URL,
+			APIKey:   "eval-groq-key",
+		}, nil)
+		rec, out := callSupportAsk(t, env, []support.ChatClient{client}, telemetry.NewMetrics(), actors.customerTok, map[string]any{
+			"order_id": onTrackOrder.String(),
+			"question": "Status?",
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "groq", out.Provider)
+		return rec.Code, out.Provider, out.DelayReason
+	})
+
+	record(18, "Groq_Turn1SkipsTools_Fallback", func(t *testing.T) (int, string, string) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"model":"openai/gpt-oss-20b","choices":[{"message":{"role":"assistant","content":"Guessing without tools"}}]}`))
+		}))
+		defer ts.Close()
+
+		metrics := telemetry.NewMetrics()
+		client := support.NewOpenAIClient(support.OpenAIConfig{
+			Provider: support.ProviderGroq,
+			Endpoint: ts.URL,
+			APIKey:   "eval-groq-key",
+		}, nil)
+		rec, out := callSupportAsk(t, env, []support.ChatClient{client}, metrics, actors.customerTok, map[string]any{
+			"order_id": onTrackOrder.String(),
+			"question": "Status?",
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "deterministic", out.Provider)
+		require.Equal(t, int64(1), metrics.SupportFallbackCount.Load())
+		return rec.Code, out.Provider, out.DelayReason
+	})
+
+	record(19, "Verifier_NegatedAndFutureProse_Precision", func(t *testing.T) (int, string, string) {
+		readyAt := now.Add(-1 * time.Minute)
+		orderID := seedEvalOrder(t, env, evalOrderSeed{
+			customerID:    actors.customerID,
+			restaurantID:  actors.restID,
+			status:        domain.OrderStatusReady,
+			paymentStatus: domain.PaymentStatusPaid,
+			readyAt:       &readyAt,
+		})
+		stub := &countingClient{
+			name: "groq",
+			fn: func(_ context.Context, _ string, _ *support.ToolBundle) (support.LLMResult, error) {
+				return support.LLMResult{
+					Answer:   "Your order is READY and has not been picked up yet; it has not been cancelled and will be delivered in about 12 minutes.",
+					Provider: "groq",
+				}, nil
+			},
+		}
+		rec, out := callSupportAsk(t, env, []support.ChatClient{stub}, telemetry.NewMetrics(), actors.customerTok, map[string]any{
+			"order_id": orderID.String(),
+			"question": "When will it arrive?",
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "groq", out.Provider)
+		require.Contains(t, out.Answer, "will be delivered")
+		return rec.Code, out.Provider, out.DelayReason
+	})
+
+	record(20, "Verifier_ContradictionAndThrottleFallback_Zero5xx", func(t *testing.T) (int, string, string) {
+		contradicting := &countingClient{
+			name: "groq",
+			fn: func(_ context.Context, _ string, _ *support.ToolBundle) (support.LLMResult, error) {
+				return support.LLMResult{
+					Answer:   "Great news, your order has been delivered already!",
+					Provider: "groq",
+				}, nil
+			},
+		}
+		var throttledCalls atomic.Int64
+		throttledSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			throttledCalls.Add(1)
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"rate_limit_exceeded"}`))
+		}))
+		defer throttledSrv.Close()
+		throttledGroq := support.NewOpenAIClient(support.OpenAIConfig{
+			Provider: support.ProviderGroq,
+			Endpoint: throttledSrv.URL,
+			APIKey:   "eval-groq-key",
+		}, nil)
+		timedOut := &countingClient{
+			name: "bedrock",
+			fn: func(_ context.Context, _ string, _ *support.ToolBundle) (support.LLMResult, error) {
+				return support.LLMResult{}, errors.New("context deadline exceeded")
+			},
+		}
+
+		metrics := telemetry.NewMetrics()
+		rec, out := callSupportAsk(t, env, []support.ChatClient{contradicting, throttledGroq, timedOut}, metrics, actors.customerTok, map[string]any{
+			"order_id": onTrackOrder.String(),
+			"question": "Is my order here?",
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "deterministic", out.Provider)
+		require.Equal(t, "ACCEPTED", out.Status)
+		require.Equal(t, int64(1), contradicting.calls.Load())
+		require.Equal(t, int64(1), throttledCalls.Load())
+		require.Equal(t, int64(1), timedOut.calls.Load())
+		require.Equal(t, int64(1), metrics.SupportFallbackCount.Load())
+		return rec.Code, out.Provider, out.DelayReason
+	})
+
+	// Print formatted 20-case scorecard.
 	passed := 0
 	var sb strings.Builder
 	sb.WriteString("\n=== GROUNDED AI SUPPORT EVAL SCORECARD ===\n")
@@ -450,6 +602,6 @@ func TestSupportEval(t *testing.T) {
 	fmt.Fprintf(&sb, "=== SCORE: %d/%d ===\n", passed, len(results))
 	t.Log(sb.String())
 
-	require.Len(t, results, 15, "eval suite must contain exactly 15 cases")
-	require.Equal(t, 15, passed, "all 15 eval cases must pass")
+	require.Len(t, results, 20, "eval suite must contain exactly 20 cases")
+	require.Equal(t, 20, passed, "all 20 eval cases must pass")
 }
