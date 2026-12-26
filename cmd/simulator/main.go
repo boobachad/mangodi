@@ -31,6 +31,18 @@ type seedActorsResponse struct {
 	Customers   []seededActor `json:"customers"`
 }
 
+type evalMetricsSnapshot struct {
+	OffersCreated        int64 `json:"offers_created"`
+	OffersExpired        int64 `json:"offers_expired"`
+	Accept409Expired     int64 `json:"accept_409_expired"`
+	Accept409Assigned    int64 `json:"accept_409_assigned"`
+	Accept409Capacity    int64 `json:"accept_409_capacity"`
+	SupportFallbackCount int64 `json:"support_fallback_count"`
+	ActiveSSEStreams     int64 `json:"active_sse_streams"`
+	IdleHTTPConns        int64 `json:"idle_http_conns"`
+	Goroutines           int   `json:"goroutines"`
+}
+
 type orderRecord struct {
 	ID            string
 	CustomerIdx   int
@@ -87,6 +99,8 @@ type simulator struct {
 	doubleCreateTotal     atomic.Int64
 	doubleCreateOK        atomic.Int64
 	sseWireViolations     atomic.Int64
+	initialGoroutines     int
+	initialIdleHTTPConns  int64
 }
 
 func main() {
@@ -155,66 +169,157 @@ func (s *simulator) run(
 	numRiders, numRests, numCusts, numOrders int,
 	duration, drainTimeout time.Duration,
 ) error {
-	_ = drainTimeout
-	_, _, _, _ = s.webhookSecret, s.databaseURL, s.seed, s.runID
 	startTime := time.Now()
-	status, _, err := s.doJSON(ctx, http.MethodGet, "/healthz", "", nil, nil)
-	if err != nil || status != http.StatusOK {
-		return fmt.Errorf("healthz failed: status=%d err=%w", status, err)
+	fmt.Printf("Tomato Chaos Simulator -> %s (%d riders, %d restaurants, %d customers, %d orders over %s)\n",
+		s.baseURL, numRiders, numRests, numCusts, numOrders, duration)
+
+	// Health check and baseline metrics snapshot.
+	code, body, err := s.doJSON(ctx, http.MethodGet, "/healthz", "", nil, nil)
+	if err != nil || code != http.StatusOK {
+		return fmt.Errorf("healthz check failed: status=%d body=%s: %w", code, string(body), err)
 	}
-	if err := s.seedActors(ctx, numRiders, numRests, numCusts); err != nil {
-		return err
+	if baseMetrics, bErr := s.fetchMetrics(ctx); bErr == nil {
+		s.initialGoroutines = baseMetrics.Goroutines
+		s.initialIdleHTTPConns = baseMetrics.IdleHTTPConns
 	}
 
-	activeRiders := int(float64(len(s.actors.Riders)) * 0.9)
+	// Seed actors via /api/eval/actors.
+	if err := s.seedActors(ctx, numRiders, numRests, numCusts); err != nil {
+		return fmt.Errorf("seed actors: %w", err)
+	}
+	fmt.Printf("Seeded %d riders (cap=2), %d restaurants, %d customers.\n",
+		len(s.actors.Riders), len(s.actors.Restaurants), len(s.actors.Customers))
+
+	// Start moving GPS pings (5s interval) for 90% of riders; leave last 10% silent (>65s offline cutoff).
+	activeRiders := (len(s.actors.Riders) * 9) / 10
 	if activeRiders < 1 {
 		activeRiders = len(s.actors.Riders)
 	}
 	bgCtx, bgCancel := context.WithCancel(ctx)
-	defer bgCancel()
-
 	var bgWG sync.WaitGroup
+
 	bgWG.Go(func() {
 		s.runLocationStreamer(bgCtx, activeRiders)
 	})
 	bgWG.Go(func() {
-		s.runProgressReporter(bgCtx, startTime, numOrders, duration)
+		s.runProgressReporter(bgCtx, startTime, numOrders, 15*time.Second)
 	})
 
+	// Start rider offer-polling workers for active riders.
 	var lateWG sync.WaitGroup
 	var deliveryWG sync.WaitGroup
 	for i := range activeRiders {
-		idx := i
-		bgWG.Go(func() {
-			s.runRiderPoller(ctx, bgCtx, idx, &lateWG, &deliveryWG)
-		})
+		bgWG.Add(1)
+		go func(riderIdx int) {
+			defer bgWG.Done()
+			s.runRiderPoller(ctx, bgCtx, riderIdx, &lateWG, &deliveryWG)
+		}(i)
 	}
 
-	var orderWG sync.WaitGroup
+	// Fire orders paced evenly over duration, with SSE listeners, webhooks, and support queries.
 	var sseWG sync.WaitGroup
-	interval := duration / time.Duration(max(numOrders, 1))
+	var orderWG sync.WaitGroup
+	interval := max(duration/time.Duration(max(numOrders, 1)), time.Millisecond)
+
+	ticker := time.NewTicker(interval)
 	for i := range numOrders {
-		idx := i
-		orderWG.Go(func() {
-			s.fireOrder(ctx, bgCtx, idx, &sseWG)
-		})
-		if i+1 < numOrders && interval > 0 {
+		if i > 0 {
 			select {
 			case <-ctx.Done():
+				ticker.Stop()
+				bgCancel()
 				return ctx.Err()
-			case <-time.After(interval):
+			case <-ticker.C:
 			}
 		}
+		orderWG.Add(1)
+		go func(idx int) {
+			defer orderWG.Done()
+			s.fireOrder(ctx, bgCtx, idx, &sseWG)
+		}(i)
 	}
+	ticker.Stop()
 	orderWG.Wait()
-	bgCancel()
-	sseWG.Wait()
+	fmt.Printf("All %d orders fired in %s. Waiting for deliveries & late-accept checks to complete...\n",
+		numOrders, time.Since(startTime).Round(time.Millisecond))
+
+	// Wait for all orders to complete or hit drainTimeout.
+	drainDeadline := time.Now().Add(drainTimeout)
+	for time.Now().Before(drainDeadline) {
+		s.mu.Lock()
+		done := len(s.completedOrders)
+		s.mu.Unlock()
+		if done >= numOrders {
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+
+	// Wait for intentional t+31s late-accept goroutines and active delivery completions.
 	lateWG.Wait()
 	deliveryWG.Wait()
+
+	// Stop background pollers, pingers, and SSE streams.
+	bgCancel()
+	sseWG.Wait()
 	bgWG.Wait()
-	_, _, _ = s.latencyPercentiles()
-	_, _, _, _ = s.bucketPercentiles("write")
-	_ = s.http5xx.Load() + s.totalHTTPRequests.Load()
+
+	// Verify persisted status of every created order via GET /api/orders/:id.
+	stuckOrders := s.countStuckOrders(ctx)
+
+	// Fetch /api/eval/metrics (poll up to 5s for active_sse_streams to settle to 0).
+	metricsSnap, mErr := s.fetchSettledMetrics(ctx, 5*time.Second)
+	if mErr != nil {
+		fmt.Printf("Warning: could not fetch /api/eval/metrics: %v\n", mErr)
+	}
+
+	// Print scorecard and latencies.
+	p50, p95, p99 := s.latencyPercentiles()
+	pollCount, pollP50, pollP95, pollP99 := s.bucketPercentiles("poll")
+	writeCount, writeP50, writeP95, writeP99 := s.bucketPercentiles("write")
+	supCount, supP50, supP95, supP99 := s.bucketPercentiles("support")
+	fmt.Println("\n=== TOMATO CHAOS SIMULATOR REPORT ===")
+	fmt.Printf("Elapsed:               %s\n", time.Since(startTime).Round(time.Millisecond))
+	fmt.Printf("Total HTTP requests:   %d\n", s.totalHTTPRequests.Load())
+	fmt.Printf("Latency p50/p95/p99:   %s / %s / %s\n", p50.Round(time.Millisecond), p95.Round(time.Millisecond), p99.Round(time.Millisecond))
+	if pollCount > 0 {
+		fmt.Printf("  poll    p50/p95/p99: %s / %s / %s (n=%d)\n", pollP50.Round(time.Millisecond), pollP95.Round(time.Millisecond), pollP99.Round(time.Millisecond), pollCount)
+	}
+	if writeCount > 0 {
+		fmt.Printf("  write   p50/p95/p99: %s / %s / %s (n=%d)\n", writeP50.Round(time.Millisecond), writeP95.Round(time.Millisecond), writeP99.Round(time.Millisecond), writeCount)
+	}
+	if supCount > 0 {
+		fmt.Printf("  support p50/p95/p99: %s / %s / %s (n=%d)\n", supP50.Round(time.Millisecond), supP95.Round(time.Millisecond), supP99.Round(time.Millisecond), supCount)
+	}
+	fmt.Printf("Location pings sent:   %d (active riders: %d, silent riders: %d)\n", s.locationPingsSent.Load(), activeRiders, len(s.actors.Riders)-activeRiders)
+	fmt.Printf("double_assignments:    %d\n", s.doubleAssignments.Load())
+	fmt.Printf("capacity_violations:   %d\n", s.capacityViolations.Load())
+	fmt.Printf("orders_created_failed: %d\n", s.ordersCreatedFailed.Load())
+	fmt.Printf("stuck_orders:          %d\n", stuckOrders)
+	fmt.Printf("http_5xx:              %d\n", s.http5xx.Load())
+	fmt.Printf("sse_location_ticks:    %d\n", s.sseLocationTicks.Load())
+	fmt.Printf("forged_webhooks_401:   %d/%d\n", s.forged401.Load(), s.forgedTotal.Load())
+	fmt.Printf("stale_webhooks_401:    %d/%d\n", s.stale401.Load(), s.staleTotal.Load())
+	fmt.Printf("late_accepts_409:      %d/%d\n", s.lateAccept409.Load(), s.lateAcceptTotal.Load())
+	fmt.Printf("duplicate_webhooks_ok: %d/%d\n", s.duplicateWebhookOK.Load(), s.duplicateWebhookTotal.Load())
+	fmt.Printf("support_queries_ok:    %d/%d\n", s.supportOK.Load(), s.supportTotal.Load())
+	fmt.Printf("eval_metrics:          offers_created=%d offers_expired=%d accept_409_expired=%d accept_409_assigned=%d accept_409_capacity=%d support_fallback=%d active_sse=%d idle_http=%d goroutines=%d\n",
+		metricsSnap.OffersCreated, metricsSnap.OffersExpired, metricsSnap.Accept409Expired,
+		metricsSnap.Accept409Assigned, metricsSnap.Accept409Capacity, metricsSnap.SupportFallbackCount,
+		metricsSnap.ActiveSSEStreams, metricsSnap.IdleHTTPConns, metricsSnap.Goroutines)
+	fmt.Println("========================================")
+
+	if s.databaseURL != "" {
+		if sqlErr := verifyDirectSQLInvariants(ctx, s.databaseURL); sqlErr != nil {
+			return fmt.Errorf("direct SQL invariant check failed: %w", sqlErr)
+		}
+	}
+
+	// Hard exit-gate assertions.
+	if err := s.checkExitGate(numOrders, stuckOrders, metricsSnap, mErr); err != nil {
+		return err
+	}
+	fmt.Println("[SIM PASS] All chaos invariants verified.")
 	return nil
 }
 
