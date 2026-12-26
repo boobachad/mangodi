@@ -22,6 +22,8 @@ func TestConfigLogValueRedactsAllSecrets(t *testing.T) {
 		JWTSecret:            "super_jwt_secret_value_32_bytes_min",
 		PaymentWebhookSecret: "whsec_super_secret_value",
 		OriginVerifySecret:   "origin_verify_secret_val",
+		GroqAPIKey:           "gsk_super_secret_groq_key",
+		AWSRegion:            "ap-south-1",
 	}
 
 	var buf bytes.Buffer
@@ -35,11 +37,13 @@ func TestConfigLogValueRedactsAllSecrets(t *testing.T) {
 		"super_jwt_secret_value_32_bytes_min",
 		"whsec_super_secret_value",
 		"origin_verify_secret_val",
+		"gsk_super_secret_groq_key",
 	} {
 		assert.NotContains(t, out, secret)
 	}
 	assert.Contains(t, out, "[REDACTED]")
 	assert.Contains(t, out, "production")
+	assert.Contains(t, out, "ap-south-1")
 }
 
 func TestConfigLoadRejectsInvalidDSNSchemesWithoutLeakingPassword(t *testing.T) {

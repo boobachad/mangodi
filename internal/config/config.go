@@ -18,6 +18,9 @@ const (
 	minPort                   = 1
 	maxPort                   = 65535
 	defaultRateLimitAPIRPM    = 600
+	defaultAWSRegion          = "ap-south-1"
+	defaultBedrockModelID     = "apac.amazon.nova-lite-v1:0"
+	defaultLLMChain           = "deterministic"
 	minJWTSecretLen           = 32
 	defaultAppEnv             = "production"
 	devDefaultPlaceholderHash = "93b2b464398b17dbd7235fa39eef52dce6fb8f407a48ac5b3b48e2fb652b91d6"
@@ -32,6 +35,10 @@ type Config struct {
 	PaymentWebhookSecret string
 	RateLimitAPIRPM      int
 	OriginVerifySecret   string
+	LLMChain             []string
+	AWSRegion            string
+	BedrockModelID       string
+	GroqAPIKey           string
 }
 
 func Load() (Config, error) {
@@ -49,6 +56,10 @@ func Load() (Config, error) {
 		PaymentWebhookSecret: strings.TrimSpace(os.Getenv("PAYMENT_WEBHOOK_SECRET")),
 		RateLimitAPIRPM:      rpm,
 		OriginVerifySecret:   strings.TrimSpace(os.Getenv("ORIGIN_VERIFY_SECRET")),
+		LLMChain:             parseChain(envOrDefault("LLM_CHAIN", defaultLLMChain)),
+		AWSRegion:            envOrDefault("AWS_REGION", defaultAWSRegion),
+		BedrockModelID:       envOrDefault("BEDROCK_MODEL_ID", defaultBedrockModelID),
+		GroqAPIKey:           strings.TrimSpace(os.Getenv("GROQ_API_KEY")),
 	}
 
 	if err := cfg.validate(); err != nil {
@@ -82,6 +93,10 @@ func (c Config) LogValue() slog.Value {
 		slog.String("payment_webhook_secret", redactSecret(c.PaymentWebhookSecret)),
 		slog.Int("rate_limit_api_rpm", c.RateLimitAPIRPM),
 		slog.String("origin_verify_secret", redactSecret(c.OriginVerifySecret)),
+		slog.Any("llm_chain", c.LLMChain),
+		slog.String("aws_region", c.AWSRegion),
+		slog.String("bedrock_model_id", c.BedrockModelID),
+		slog.String("groq_api_key", redactSecret(c.GroqAPIKey)),
 	)
 }
 
@@ -145,4 +160,19 @@ func parsePositiveIntEnv(key string, fallback int) (int, error) {
 		return 0, fmt.Errorf("%s must be a positive integer", key)
 	}
 	return v, nil
+}
+
+func parseChain(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		trimmed := strings.ToLower(strings.TrimSpace(p))
+		if trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return []string{defaultLLMChain}
+	}
+	return out
 }

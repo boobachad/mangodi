@@ -69,6 +69,10 @@ services:
       PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-whsec_local_dev_webhook_secret}
       RATE_LIMIT_API_RPM: ${RATE_LIMIT_API_RPM:-600}
       ORIGIN_VERIFY_SECRET: ${ORIGIN_VERIFY_SECRET:-}
+      LLM_CHAIN: ${LLM_CHAIN:-deterministic}
+      AWS_REGION: ${AWS_REGION:-ap-south-1}
+      BEDROCK_MODEL_ID: ${BEDROCK_MODEL_ID:-apac.amazon.nova-lite-v1:0}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
     logging:
       driver: json-file
       options:

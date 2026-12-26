@@ -22,6 +22,7 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("JWT_SECRET", "test_jwt_secret_at_least_32_bytes_long")
 	t.Setenv("RATE_LIMIT_API_RPM", "")
 	t.Setenv("ORIGIN_VERIFY_SECRET", "")
+	t.Setenv("LLM_CHAIN", "")
 
 	cfg, err := config.Load()
 	require.NoError(t, err)
@@ -29,6 +30,9 @@ func TestLoadDefaults(t *testing.T) {
 	assert.Equal(t, "8080", cfg.Port)
 	assert.Equal(t, 600, cfg.RateLimitAPIRPM)
 	assert.Empty(t, cfg.OriginVerifySecret)
+	assert.Equal(t, []string{"deterministic"}, cfg.LLMChain)
+	assert.Equal(t, "ap-south-1", cfg.AWSRegion)
+	assert.Equal(t, "apac.amazon.nova-lite-v1:0", cfg.BedrockModelID)
 }
 
 func TestLoadRequiresCoreEnvVarsAndValidTypes(t *testing.T) {
@@ -67,4 +71,16 @@ func TestLoadRequiresCoreEnvVarsAndValidTypes(t *testing.T) {
 			require.ErrorContains(t, err, "PORT must be an integer between 1 and 65535")
 		})
 	}
+}
+
+func TestLoadParsesLLMChain(t *testing.T) {
+	t.Setenv("PORT", "8080")
+	t.Setenv("DATABASE_URL", testDBURL)
+	t.Setenv("REDIS_URL", testRedisURL)
+	t.Setenv("JWT_SECRET", "test_jwt_secret_at_least_32_bytes_long")
+	t.Setenv("LLM_CHAIN", " Bedrock , groq ")
+
+	cfg, err := config.Load()
+	require.NoError(t, err)
+	assert.Equal(t, []string{"bedrock", "groq"}, cfg.LLMChain)
 }
