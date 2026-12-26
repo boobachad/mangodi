@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -135,4 +136,137 @@ func TestSupport_OrderResolutionAndDeterministicRenderer(t *testing.T) {
 	require.NoError(t, json.Unmarshal(recRecent.Body.Bytes(), &resp1))
 	require.Equal(t, recentOrder.String(), resp1.OrderID)
 	require.Equal(t, string(domain.DelayReasonPaymentPending), resp1.DelayReason)
+}
+
+func TestClassifyDelayReason_AllSevenEnums(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	t.Cleanup(func() { assertNoGoroutineLeaks(t) })
+
+	now := time.Now().UTC()
+	pastLong := now.Add(-45 * time.Minute)
+	pastRecent := now.Add(-2 * time.Minute)
+
+	cases := []struct {
+		name string
+		in   support.DelayInput
+		want domain.DelayReason
+	}{
+		{
+			name: "CANCELLED",
+			in:   support.DelayInput{Status: domain.OrderStatusCancelled, Now: now},
+			want: domain.DelayReasonCancelled,
+		},
+		{
+			name: "PAYMENT_PENDING",
+			in:   support.DelayInput{Status: domain.OrderStatusPlaced, PaymentStatus: domain.PaymentStatusPending, Now: now},
+			want: domain.DelayReasonPaymentPending,
+		},
+		{
+			name: "KITCHEN_PREP_OVERDUE",
+			in:   support.DelayInput{Status: domain.OrderStatusAccepted, PaymentStatus: domain.PaymentStatusPaid, PaidAt: &pastLong, AvgPrepSeconds: 600, Now: now},
+			want: domain.DelayReasonKitchenPrepOverdue,
+		},
+		{
+			name: "RIDER_OFFER_TIMEOUT",
+			in:   support.DelayInput{Status: domain.OrderStatusReady, PaymentStatus: domain.PaymentStatusPaid, HasRider: false, OfferCount: 2, ExpiredOfferCount: 1, Now: now},
+			want: domain.DelayReasonRiderOfferTimeout,
+		},
+		{
+			name: "NO_NEARBY_RIDERS",
+			in:   support.DelayInput{Status: domain.OrderStatusReady, PaymentStatus: domain.PaymentStatusPaid, HasRider: false, OfferCount: 0, ExpiredOfferCount: 0, Now: now},
+			want: domain.DelayReasonNoNearbyRiders,
+		},
+		{
+			name: "TRANSIT_DELAY",
+			in:   support.DelayInput{Status: domain.OrderStatusPickedUp, PaymentStatus: domain.PaymentStatusPaid, HasRider: true, PickedUpAt: &pastLong, ExpectedTransitSeconds: 300, Now: now},
+			want: domain.DelayReasonTransitDelay,
+		},
+		{
+			name: "ON_TRACK",
+			in:   support.DelayInput{Status: domain.OrderStatusAccepted, PaymentStatus: domain.PaymentStatusPaid, PaidAt: &pastRecent, AvgPrepSeconds: 600, Now: now},
+			want: domain.DelayReasonOnTrack,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, support.ClassifyDelayReason(tc.in))
+		})
+	}
+}
+
+func TestContradictionVerifier_PrecisionAndRecall(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	t.Cleanup(func() { assertNoGoroutineLeaks(t) })
+
+	snapReady := support.OrderSnapshot{
+		Status:        domain.OrderStatusReady,
+		PaymentStatus: domain.PaymentStatusPaid,
+		DelayReason:   domain.DelayReasonNoNearbyRiders,
+	}
+
+	// Valid negated and future prose must PASS.
+	require.NoError(t, support.VerifyAnswer("Your order is READY and not yet PICKED_UP; it will be delivered in about 12 minutes.", snapReady, "READY", "NO_NEARBY_RIDERS"))
+	require.NoError(t, support.VerifyAnswer("Your order has not been cancelled and has not been delivered yet.", snapReady, "READY", "NO_NEARBY_RIDERS"))
+
+	// Affirmative current/past contradictions must FAIL.
+	require.Error(t, support.VerifyAnswer("Good news! Your order has already been delivered to your doorstep.", snapReady, "READY", "NO_NEARBY_RIDERS"))
+	require.Error(t, support.VerifyAnswer("Your order was cancelled by the restaurant.", snapReady, "READY", "NO_NEARBY_RIDERS"))
+	require.Error(t, support.VerifyAnswer("The rider has already picked up your order.", snapReady, "READY", "NO_NEARBY_RIDERS"))
+	require.Error(t, support.VerifyAnswer("Status mismatch.", snapReady, "DELIVERED", "NO_NEARBY_RIDERS"))
+}
+
+func TestCircuitBreaker_60sSynctestWindow(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	t.Cleanup(func() { assertNoGoroutineLeaks(t) })
+
+	synctest.Test(t, func(t *testing.T) {
+		cb := support.NewCircuitBreaker(60 * time.Second)
+		require.True(t, cb.Allow("groq"))
+
+		cb.Trip("groq")
+		require.True(t, cb.Allow("groq"), "1st failure must not open breaker")
+		cb.Trip("groq")
+		require.True(t, cb.Allow("groq"), "2nd failure must not open breaker")
+		cb.Trip("groq")
+		require.False(t, cb.Allow("groq"), "3rd consecutive failure must open breaker immediately")
+		require.True(t, cb.Allow("bedrock"), "breaker must be isolated per provider")
+
+		<-time.After(59 * time.Second)
+		require.False(t, cb.Allow("groq"), "breaker must remain open at 59s")
+
+		<-time.After(2 * time.Second)
+		require.True(t, cb.Allow("groq"), "breaker must reset after 60s")
+	})
+}
+
+func TestClassifyDelayReasonUsesPromisedDeliveryAt(t *testing.T) {
+	now := time.Now().UTC()
+	pickedUpAt := now.Add(-15 * time.Minute)
+
+	// Still within promised_delivery_at + 300s buffer -> ON_TRACK (even though pickedUpAt was 15m ago).
+	promisedFuture := now.Add(-2 * time.Minute)
+	reason := support.ClassifyDelayReason(support.DelayInput{
+		Status:                 domain.OrderStatusPickedUp,
+		PaymentStatus:          domain.PaymentStatusPaid,
+		HasRider:               true,
+		ExpectedTransitSeconds: 300,
+		PickedUpAt:             &pickedUpAt,
+		PromisedDeliveryAt:     &promisedFuture,
+		Now:                    now,
+	})
+	require.Equal(t, domain.DelayReasonOnTrack, reason)
+
+	// Past promised_delivery_at + 300s -> TRANSIT_DELAY.
+	promisedOverdue := now.Add(-6 * time.Minute)
+	reason = support.ClassifyDelayReason(support.DelayInput{
+		Status:                 domain.OrderStatusPickedUp,
+		PaymentStatus:          domain.PaymentStatusPaid,
+		HasRider:               true,
+		ExpectedTransitSeconds: 300,
+		PickedUpAt:             &pickedUpAt,
+		PromisedDeliveryAt:     &promisedOverdue,
+		Now:                    now,
+	})
+	require.Equal(t, domain.DelayReasonTransitDelay, reason)
 }
