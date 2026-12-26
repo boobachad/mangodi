@@ -21,6 +21,10 @@ const (
 	defaultRiderCapacity = 2
 	maxSeedActors        = 500
 	maxRiderCapacity     = 100
+	maxRestaurantJitterM = 280.0
+	maxRiderJitterM      = 1400.0
+	metersPerDegreeLat   = 111320.0
+	goldenAngleRad       = 2.399963229728653
 	seedTokenTTL         = 24 * time.Hour
 	rollbackTimeout      = 5 * time.Second
 	redisSeedTimeout     = 5 * time.Second
@@ -126,6 +130,12 @@ func (h *Handler) handleSeedActors(ctx context.Context, input *SeedActorsInput) 
 		return nil, err
 	}
 
+	if req.Riders > 0 {
+		if err := h.preflightRedis(ctx); err != nil {
+			return nil, httpapi.ToHumaError(ctx, h.logger, err)
+		}
+	}
+
 	capacity := req.RiderCapacity
 	if capacity == 0 {
 		capacity = defaultRiderCapacity
@@ -142,7 +152,10 @@ func (h *Handler) handleSeedActors(ctx context.Context, input *SeedActorsInput) 
 		return nil, httpapi.ToHumaError(ctx, h.logger, err)
 	}
 
-	_ = riderCoords
+	if err := h.seedRidersRedis(ctx, riderCoords); err != nil {
+		h.compensateSeededActors(ctx, out)
+		return nil, httpapi.ToHumaError(ctx, h.logger, err)
+	}
 
 	return out, nil
 }
