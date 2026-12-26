@@ -50,26 +50,40 @@ type simulator struct {
 
 	actors seedActorsResponse
 
-	mu                 sync.Mutex
-	latencies          []time.Duration
-	pollLatencies      []time.Duration
-	writeLatencies     []time.Duration
-	supportLatencies   []time.Duration
-	ordersByID         map[string]*orderRecord
-	assignedRider      map[string]string
-	riderActiveCount   map[string]int
-	lateOfferTriggered map[string]bool
-	ignoredOfferIDs    map[string]bool
-	raceOfferTriggered map[string]bool
-	completedOrders    map[string]bool
-	doubleAssignments  atomic.Int64
-	capacityViolations atomic.Int64
-	http5xx            atomic.Int64
-	lateAcceptTotal    atomic.Int64
-	lateAccept409      atomic.Int64
-	raceWinnersTotal   atomic.Int64
-	locationPingsSent  atomic.Int64
-	totalHTTPRequests  atomic.Int64
+	mu                    sync.Mutex
+	latencies             []time.Duration
+	pollLatencies         []time.Duration
+	writeLatencies        []time.Duration
+	supportLatencies      []time.Duration
+	ordersByID            map[string]*orderRecord
+	assignedRider         map[string]string
+	riderActiveCount      map[string]int
+	lateOfferTriggered    map[string]bool
+	ignoredOfferIDs       map[string]bool
+	raceOfferTriggered    map[string]bool
+	completedOrders       map[string]bool
+	ordersCreatedFailed   atomic.Int64
+	doubleAssignments     atomic.Int64
+	capacityViolations    atomic.Int64
+	http5xx               atomic.Int64
+	forgedTotal           atomic.Int64
+	forged401             atomic.Int64
+	staleTotal            atomic.Int64
+	stale401              atomic.Int64
+	lateAcceptTotal       atomic.Int64
+	lateAccept409         atomic.Int64
+	supportTotal          atomic.Int64
+	supportOK             atomic.Int64
+	raceWinnersTotal      atomic.Int64
+	duplicateWebhookTotal atomic.Int64
+	duplicateWebhookOK    atomic.Int64
+	locationPingsSent     atomic.Int64
+	totalHTTPRequests     atomic.Int64
+	hijackAttempts        atomic.Int64
+	hijackTotal           atomic.Int64
+	hijack403             atomic.Int64
+	doubleCreateTotal     atomic.Int64
+	doubleCreateOK        atomic.Int64
 }
 
 func main() {
@@ -171,7 +185,26 @@ func (s *simulator) run(
 			s.runRiderPoller(ctx, bgCtx, idx, &lateWG, &deliveryWG)
 		})
 	}
+
+	var orderWG sync.WaitGroup
+	var sseWG sync.WaitGroup
+	interval := duration / time.Duration(max(numOrders, 1))
+	for i := range numOrders {
+		idx := i
+		orderWG.Go(func() {
+			s.fireOrder(ctx, bgCtx, idx, &sseWG)
+		})
+		if i+1 < numOrders && interval > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(interval):
+			}
+		}
+	}
+	orderWG.Wait()
 	bgCancel()
+	sseWG.Wait()
 	lateWG.Wait()
 	deliveryWG.Wait()
 	bgWG.Wait()

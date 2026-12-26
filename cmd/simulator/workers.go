@@ -155,6 +155,7 @@ func (s *simulator) handleRiderOffer(ctx context.Context, rider seededRider, off
 	wantSSE := rec.WantSSE
 	s.mu.Unlock()
 
+	s.maybeInjectForeignHijack(ctx, rider, offerID)
 	accepted := s.acceptOffer(ctx, rider, offerID, wantRace)
 	if !accepted {
 		return
@@ -225,4 +226,25 @@ func (s *simulator) acceptOffer(ctx context.Context, rider seededRider, offerID 
 		return true
 	}
 	return false
+}
+
+func (s *simulator) maybeInjectForeignHijack(ctx context.Context, rider seededRider, offerID string) {
+	if len(s.actors.Riders) < 2 || s.hijackAttempts.Add(1) > 5 {
+		return
+	}
+	var other seededRider
+	for _, cand := range s.actors.Riders {
+		if cand.ID != rider.ID {
+			other = cand
+			break
+		}
+	}
+	if other.ID == "" {
+		return
+	}
+	s.hijackTotal.Add(1)
+	c, _, _ := s.doJSON(ctx, http.MethodPost, fmt.Sprintf("/api/riders/%s/offers/%s/accept", other.ID, offerID), other.Token, nil, nil)
+	if c == http.StatusForbidden {
+		s.hijack403.Add(1)
+	}
 }
