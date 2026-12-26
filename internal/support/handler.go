@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
@@ -18,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/boobachad/mangodi/internal/auth"
+	"github.com/boobachad/mangodi/internal/db"
 	"github.com/boobachad/mangodi/internal/domain"
 	"github.com/boobachad/mangodi/internal/httpapi"
 	"github.com/boobachad/mangodi/internal/telemetry"
@@ -86,23 +88,37 @@ func (h *Handler) handleAsk(ctx context.Context, in *askSupportInput) (*askSuppo
 	if err != nil {
 		return nil, httpapi.ToHumaError(ctx, h.logger, err)
 	}
+
 	rawOrderID, question, err := parseAskBody(in.RawBody)
 	if err != nil {
 		return nil, httpapi.ToHumaError(ctx, h.logger, err)
 	}
+
 	orderID, err := h.resolveOrderID(ctx, claims, rawOrderID, question)
 	if err != nil {
 		return nil, httpapi.ToHumaError(ctx, h.logger, err)
 	}
-	var owners orderOwners
-	if err := h.pool.QueryRow(ctx, `SELECT customer_id, rider_id FROM orders WHERE id = $1`, orderID).Scan(&owners.customerID, &owners.riderID); err != nil {
+
+	snap, owner, err := h.loadAuthoritativeSnapshot(ctx, orderID)
+	if err != nil {
 		return nil, httpapi.ToHumaError(ctx, h.logger, err)
 	}
-	if !isAuthorizedForOrder(claims, owners) {
-		return nil, httpapi.ToHumaError(ctx, h.logger, domain.NewAppError(http.StatusForbidden, domain.ErrCodeForbidden, "forbidden"))
+
+	if !isAuthorizedForOrder(claims, owner) {
+		return nil, httpapi.ToHumaError(ctx, h.logger,
+			domain.NewAppError(http.StatusForbidden, domain.ErrCodeForbidden, "not authorized to access this order"))
 	}
+
+	answer, provider := h.generateGroundedAnswer(ctx, question, snap)
+
 	out := &askSupportOutput{}
-	out.Body.OrderID = orderID.String()
+	out.Body.OrderID = snap.OrderID.String()
+	out.Body.Status = string(snap.Status)
+	out.Body.DelayReason = string(snap.DelayReason)
+	out.Body.ETASeconds = snap.ETASeconds
+	out.Body.Answer = answer
+	out.Body.Provider = provider
+	out.Body.Evidence = BuildEvidence(snap)
 	return out, nil
 }
 
@@ -209,4 +225,214 @@ func isAuthorizedForOrder(claims auth.Claims, owners orderOwners) bool {
 	default:
 		return false
 	}
+}
+
+type orderSnapshotRow struct {
+	owners             orderOwners
+	status             domain.OrderStatus
+	payStatus          domain.PaymentStatus
+	restCoords         domain.Coords
+	dropCoords         domain.Coords
+	avgPrep            int
+	createdAt          time.Time
+	paidAt             *time.Time
+	readyAt            *time.Time
+	assignedAt         *time.Time
+	pickedUpAt         *time.Time
+	promisedDeliveryAt *time.Time
+	offerCount         int
+	expiredOffers      int
+	pendingOffers      int
+}
+
+func (h *Handler) queryOrderSnapshotRow(ctx context.Context, q db.QueryRower, orderID uuid.UUID) (orderSnapshotRow, error) {
+	var (
+		row          orderSnapshotRow
+		statusStr    string
+		payStatusStr string
+	)
+	err := q.QueryRow(ctx, `
+		SELECT o.customer_id, o.restaurant_id, o.rider_id, o.status, o.payment_status,
+		       r.lat, r.lng, r.avg_prep_seconds,
+		       o.dropoff_lat, o.dropoff_lng,
+		       o.created_at, o.paid_at, o.ready_at, o.assigned_at, o.picked_up_at, o.promised_delivery_at,
+		       (SELECT COUNT(*) FROM dispatch_offers d WHERE d.order_id = o.id),
+		       (SELECT COUNT(*) FROM dispatch_offers d WHERE d.order_id = o.id AND d.status = 'EXPIRED'),
+		       (SELECT COUNT(*) FROM dispatch_offers d WHERE d.order_id = o.id AND d.status = 'PENDING')
+		FROM orders o
+		JOIN restaurants r ON r.id = o.restaurant_id
+		WHERE o.id = $1
+	`, orderID).Scan(
+		&row.owners.customerID, &row.owners.restaurantID, &row.owners.riderID, &statusStr, &payStatusStr,
+		&row.restCoords.Lat, &row.restCoords.Lng, &row.avgPrep,
+		&row.dropCoords.Lat, &row.dropCoords.Lng,
+		&row.createdAt, &row.paidAt, &row.readyAt, &row.assignedAt, &row.pickedUpAt, &row.promisedDeliveryAt,
+		&row.offerCount, &row.expiredOffers, &row.pendingOffers,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return orderSnapshotRow{}, domain.NewAppError(http.StatusNotFound, domain.ErrCodeNotFound, "order not found")
+	}
+	if err != nil {
+		return orderSnapshotRow{}, fmt.Errorf("load order snapshot: %w", err)
+	}
+	row.status = domain.OrderStatus(statusStr)
+	row.payStatus = domain.PaymentStatus(payStatusStr)
+	return row, nil
+}
+
+func (h *Handler) loadOrderAndRouteTx(ctx context.Context, orderID uuid.UUID) (orderSnapshotRow, []domain.RouteStop, error) {
+	tx, err := h.pool.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return orderSnapshotRow{}, nil, fmt.Errorf("begin support read tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+	}()
+
+	row, err := h.queryOrderSnapshotRow(ctx, tx, orderID)
+	if err != nil {
+		return orderSnapshotRow{}, nil, err
+	}
+
+	var stops []domain.RouteStop
+	if row.owners.riderID != nil && (row.status == domain.OrderStatusReady || row.status == domain.OrderStatusPickedUp) {
+		stops, _ = db.LoadRiderRouteStops(ctx, tx, *row.owners.riderID)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return orderSnapshotRow{}, nil, fmt.Errorf("commit support read tx: %w", err)
+	}
+	return row, stops, nil
+}
+
+func (h *Handler) loadAuthoritativeSnapshot(ctx context.Context, orderID uuid.UUID) (OrderSnapshot, orderOwners, error) {
+	row, stops, err := h.loadOrderAndRouteTx(ctx, orderID)
+	if err != nil {
+		return OrderSnapshot{}, orderOwners{}, err
+	}
+	activeTracking := row.status == domain.OrderStatusReady || row.status == domain.OrderStatusPickedUp
+
+	var riderLoc *domain.Coords
+	if row.owners.riderID != nil && activeTracking && h.locator != nil {
+		if loc, locErr := h.locator.GetRiderLocation(ctx, *row.owners.riderID); locErr == nil {
+			riderLoc = loc
+		}
+	}
+	riderLocStale := row.owners.riderID != nil && activeTracking && riderLoc == nil
+
+	now := time.Now().UTC()
+	remPrep := computeRemainingPrep(row.status, row.avgPrep, row.paidAt, row.createdAt, now)
+	etaSec := domain.CalculateBatchedETA(domain.ETAInput{
+		Status:               row.status,
+		HasRider:             row.owners.riderID != nil,
+		RemainingPrepSeconds: remPrep,
+		Restaurant:           row.restCoords,
+		Dropoff:              row.dropCoords,
+		Rider:                riderLoc,
+	}, stops, orderID)
+
+	lastMileSec := domain.TravelSeconds(domain.HaversineKM(row.restCoords, row.dropCoords))
+	delayReason := ClassifyDelayReason(DelayInput{
+		Status:                 row.status,
+		PaymentStatus:          row.payStatus,
+		HasRider:               row.owners.riderID != nil,
+		OfferCount:             row.offerCount,
+		ExpiredOfferCount:      row.expiredOffers,
+		PendingOfferCount:      row.pendingOffers,
+		AvgPrepSeconds:         row.avgPrep,
+		ExpectedTransitSeconds: lastMileSec,
+		CreatedAt:              row.createdAt,
+		PaidAt:                 row.paidAt,
+		ReadyAt:                row.readyAt,
+		AssignedAt:             row.assignedAt,
+		PickedUpAt:             row.pickedUpAt,
+		PromisedDeliveryAt:     row.promisedDeliveryAt,
+		Now:                    now,
+	})
+
+	return OrderSnapshot{
+		OrderID:            orderID,
+		Status:             row.status,
+		PaymentStatus:      row.payStatus,
+		DelayReason:        delayReason,
+		ETASeconds:         etaSec,
+		HasRider:           row.owners.riderID != nil,
+		OfferCount:         row.offerCount,
+		ExpiredOfferCount:  row.expiredOffers,
+		PendingOfferCount:  row.pendingOffers,
+		AvgPrepSeconds:     row.avgPrep,
+		RiderLocation:      riderLoc,
+		RiderLocationStale: riderLocStale,
+	}, row.owners, nil
+}
+
+func computeRemainingPrep(status domain.OrderStatus, avgPrep int, _ *time.Time, createdAt, now time.Time) int {
+	return domain.RemainingPrepSeconds(status, avgPrep, createdAt, now)
+}
+
+const (
+	llmChainTimeout = 12 * time.Second
+)
+
+func (h *Handler) generateGroundedAnswer(ctx context.Context, question string, snap OrderSnapshot) (string, string) {
+	chainCtx, cancel := context.WithTimeout(ctx, llmChainTimeout)
+	defer cancel()
+
+	bundle := NewToolBundle(snap)
+	attemptedLLM := false
+
+	for _, client := range h.providers {
+		if client == nil || chainCtx.Err() != nil {
+			if chainCtx.Err() != nil {
+				break
+			}
+			continue
+		}
+		attemptedLLM = true
+		if answer, name, ok := h.tryProvider(ctx, chainCtx, client, question, bundle, snap); ok {
+			return answer, name
+		}
+	}
+
+	if attemptedLLM && h.metrics != nil {
+		h.metrics.SupportFallbackCount.Add(1)
+	}
+	return RenderDeterministicAnswer(snap), ProviderDeterministic
+}
+
+func (h *Handler) tryProvider(
+	parentCtx context.Context,
+	chainCtx context.Context,
+	client ChatClient,
+	question string,
+	bundle *ToolBundle,
+	snap OrderSnapshot,
+) (string, string, bool) {
+	name := client.Name()
+	if !h.breaker.Allow(name) {
+		return "", "", false
+	}
+	res, err := client.Ask(chainCtx, question, bundle)
+	if err != nil {
+		h.breaker.Trip(name)
+		if h.logger != nil {
+			h.logger.WarnContext(parentCtx, "support provider failed, failing over",
+				slog.String("provider", name),
+				slog.String("error", err.Error()),
+			)
+		}
+		return "", "", false
+	}
+	if err := VerifyAnswer(res.Answer, snap, res.ReportedStatus, res.ReportedDelayReason); err != nil {
+		if h.logger != nil {
+			h.logger.WarnContext(parentCtx, "support answer failed contradiction check, failing over",
+				slog.String("provider", name),
+				slog.String("error", err.Error()),
+			)
+		}
+		return "", "", false
+	}
+	return res.Answer, name, true
 }
