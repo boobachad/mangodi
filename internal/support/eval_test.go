@@ -1,14 +1,25 @@
 package support_test
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"runtime/pprof"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
+	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/document"
+	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
@@ -227,6 +238,203 @@ func TestSupportEval(t *testing.T) {
 		return rec.Code, out.Provider, out.DelayReason
 	})
 
+	record(12, "Bedrock_Temp00001_SubmitSupportAnswer", func(t *testing.T) (int, string, string) {
+		readyAt := now.Add(-3 * time.Minute)
+		orderID := seedEvalOrder(t, env, evalOrderSeed{
+			customerID:    actors.customerID,
+			restaurantID:  actors.restID,
+			offerRiderID:  actors.riderID,
+			status:        domain.OrderStatusReady,
+			paymentStatus: domain.PaymentStatusPaid,
+			readyAt:       &readyAt,
+			expiredOffers: 1,
+		})
+		mock := &evalMockConverse{
+			fn: func(turn int, in *bedrockruntime.ConverseInput) (*bedrockruntime.ConverseOutput, error) {
+				require.NotNil(t, in.InferenceConfig)
+				require.NotNil(t, in.InferenceConfig.Temperature)
+				require.InDelta(t, float32(0.00001), *in.InferenceConfig.Temperature, 1e-7)
+				if turn == 1 {
+					_, isAny := in.ToolConfig.ToolChoice.(*types.ToolChoiceMemberAny)
+					require.True(t, isAny, "turn 1 must use ToolChoiceMemberAny")
+					return &bedrockruntime.ConverseOutput{
+						Output: &types.ConverseOutputMemberMessage{
+							Value: types.Message{
+								Role: types.ConversationRoleAssistant,
+								Content: []types.ContentBlock{
+									&types.ContentBlockMemberToolUse{
+										Value: types.ToolUseBlock{
+											ToolUseId: aws.String("tu-1"),
+											Name:      aws.String("get_order_state"),
+											Input:     document.NewLazyDocument(map[string]any{}),
+										},
+									},
+								},
+							},
+						},
+					}, nil
+				}
+				toolChoice, isTool := in.ToolConfig.ToolChoice.(*types.ToolChoiceMemberTool)
+				require.True(t, isTool, "turn 2 must force submit_support_answer")
+				require.Equal(t, "submit_support_answer", aws.ToString(toolChoice.Value.Name))
+				return &bedrockruntime.ConverseOutput{
+					Output: &types.ConverseOutputMemberMessage{
+						Value: types.Message{
+							Role: types.ConversationRoleAssistant,
+							Content: []types.ContentBlock{
+								&types.ContentBlockMemberToolUse{
+									Value: types.ToolUseBlock{
+										ToolUseId: aws.String("tu-2"),
+										Name:      aws.String("submit_support_answer"),
+										Input: document.NewLazyDocument(map[string]any{
+											"reported_status":       "READY",
+											"reported_delay_reason": "RIDER_OFFER_TIMEOUT",
+											"answer":                "Your order is READY while we reassign a rider after an earlier offer timed out.",
+										}),
+									},
+								},
+							},
+						},
+					},
+				}, nil
+			},
+		}
+		client := support.NewBedrockClientWithAPI(mock, "apac.amazon.nova-lite-v1:0", nil)
+		rec, out := callSupportAsk(t, env, []support.ChatClient{client}, telemetry.NewMetrics(), actors.customerTok, map[string]any{
+			"order_id": orderID.String(),
+			"question": "Why is my order waiting?",
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "bedrock", out.Provider)
+		require.Equal(t, "RIDER_OFFER_TIMEOUT", out.DelayReason)
+		return rec.Code, out.Provider, out.DelayReason
+	})
+
+	record(13, "Bedrock_ReportedStatusContradiction_Fallback", func(t *testing.T) (int, string, string) {
+		mock := &evalMockConverse{
+			fn: func(turn int, _ *bedrockruntime.ConverseInput) (*bedrockruntime.ConverseOutput, error) {
+				if turn == 1 {
+					return &bedrockruntime.ConverseOutput{
+						Output: &types.ConverseOutputMemberMessage{
+							Value: types.Message{
+								Role: types.ConversationRoleAssistant,
+								Content: []types.ContentBlock{
+									&types.ContentBlockMemberToolUse{
+										Value: types.ToolUseBlock{
+											ToolUseId: aws.String("tu-1"),
+											Name:      aws.String("get_order_state"),
+											Input:     document.NewLazyDocument(map[string]any{}),
+										},
+									},
+								},
+							},
+						},
+					}, nil
+				}
+				return &bedrockruntime.ConverseOutput{
+					Output: &types.ConverseOutputMemberMessage{
+						Value: types.Message{
+							Role: types.ConversationRoleAssistant,
+							Content: []types.ContentBlock{
+								&types.ContentBlockMemberToolUse{
+									Value: types.ToolUseBlock{
+										ToolUseId: aws.String("tu-2"),
+										Name:      aws.String("submit_support_answer"),
+										Input: document.NewLazyDocument(map[string]any{
+											"reported_status":       "DELIVERED",
+											"reported_delay_reason": "ON_TRACK",
+											"answer":                "Your order is on track.",
+										}),
+									},
+								},
+							},
+						},
+					},
+				}, nil
+			},
+		}
+		metrics := telemetry.NewMetrics()
+		client := support.NewBedrockClientWithAPI(mock, "apac.amazon.nova-lite-v1:0", nil)
+		rec, out := callSupportAsk(t, env, []support.ChatClient{client}, metrics, actors.customerTok, map[string]any{
+			"order_id": onTrackOrder.String(),
+			"question": "Status?",
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "deterministic", out.Provider)
+		require.Equal(t, int64(1), metrics.SupportFallbackCount.Load())
+		return rec.Code, out.Provider, out.DelayReason
+	})
+
+	record(14, "Bedrock_Error_CascadesToGroq", func(t *testing.T) (int, string, string) {
+		failingBedrock := &countingClient{
+			name: support.ProviderBedrock,
+			fn: func(_ context.Context, _ string, _ *support.ToolBundle) (support.LLMResult, error) {
+				return support.LLMResult{}, errors.New("bedrock unavailable")
+			},
+		}
+		var turn atomic.Int32
+		groqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if turn.Add(1) == 1 {
+				_, _ = w.Write([]byte(`{"model":"openai/gpt-oss-20b","choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call_q0","type":"function","function":{"name":"get_order_state","arguments":"{}"}}]}}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"model":"openai/gpt-oss-20b","choices":[{"message":{"role":"assistant","content":"Your order is ACCEPTED and currently on track."}}]}`))
+		}))
+		defer groqSrv.Close()
+
+		groqClient := support.NewOpenAIClient(support.OpenAIConfig{
+			Provider: support.ProviderGroq,
+			Endpoint: groqSrv.URL,
+			APIKey:   "eval-groq-key",
+		}, nil)
+		rec, out := callSupportAsk(t, env, []support.ChatClient{failingBedrock, groqClient}, telemetry.NewMetrics(), actors.customerTok, map[string]any{
+			"order_id": onTrackOrder.String(),
+			"question": "Any update?",
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "groq", out.Provider)
+		require.Equal(t, int64(1), failingBedrock.calls.Load())
+		require.Equal(t, int32(2), turn.Load())
+		return rec.Code, out.Provider, out.DelayReason
+	})
+
+	record(15, "Groq_IncludeReasoningFalse_NoReasoningFormat", func(t *testing.T) (int, string, string) {
+		var turn atomic.Int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, err := io.ReadAll(r.Body)
+			assert.NoError(t, err)
+			var reqMap map[string]any
+			assert.NoError(t, json.Unmarshal(raw, &reqMap))
+			assert.Equal(t, false, reqMap["include_reasoning"])
+			assert.NotContains(t, reqMap, "reasoning_format")
+			assert.Equal(t, "low", reqMap["reasoning_effort"])
+			assert.InDelta(t, 0.01, reqMap["temperature"], 1e-6)
+
+			n := turn.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				_, _ = w.Write([]byte(`{"model":"openai/gpt-oss-20b","choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call_q1","type":"function","function":{"name":"get_order_state","arguments":"{}"}}]}}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"model":"openai/gpt-oss-20b","choices":[{"message":{"role":"assistant","content":"Your order is ACCEPTED and being prepared on schedule."}}]}`))
+		}))
+		defer ts.Close()
+
+		client := support.NewOpenAIClient(support.OpenAIConfig{
+			Provider: support.ProviderGroq,
+			Endpoint: ts.URL,
+			APIKey:   "eval-groq-key",
+		}, nil)
+		rec, out := callSupportAsk(t, env, []support.ChatClient{client}, telemetry.NewMetrics(), actors.customerTok, map[string]any{
+			"order_id": onTrackOrder.String(),
+			"question": "Status?",
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "groq", out.Provider)
+		return rec.Code, out.Provider, out.DelayReason
+	})
+
 	passed := 0
 	var sb strings.Builder
 	sb.WriteString("\n=== GROUNDED AI SUPPORT EVAL SCORECARD ===\n")
@@ -242,6 +450,6 @@ func TestSupportEval(t *testing.T) {
 	fmt.Fprintf(&sb, "=== SCORE: %d/%d ===\n", passed, len(results))
 	t.Log(sb.String())
 
-	require.Len(t, results, 11, "eval suite must contain exactly 11 cases")
-	require.Equal(t, 11, passed, "all 11 eval cases must pass")
+	require.Len(t, results, 15, "eval suite must contain exactly 15 cases")
+	require.Equal(t, 15, passed, "all 15 eval cases must pass")
 }

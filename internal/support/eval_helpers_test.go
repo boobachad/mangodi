@@ -2,12 +2,15 @@ package support_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
@@ -49,6 +52,20 @@ type evalOrderSeed struct {
 	assignedAt    *time.Time
 	pickedUpAt    *time.Time
 	expiredOffers int
+}
+
+type evalMockConverse struct {
+	mu     sync.Mutex
+	inputs []*bedrockruntime.ConverseInput
+	fn     func(turn int, in *bedrockruntime.ConverseInput) (*bedrockruntime.ConverseOutput, error)
+}
+
+func (m *evalMockConverse) Converse(_ context.Context, params *bedrockruntime.ConverseInput, _ ...func(*bedrockruntime.Options)) (*bedrockruntime.ConverseOutput, error) {
+	m.mu.Lock()
+	m.inputs = append(m.inputs, params)
+	turn := len(m.inputs)
+	m.mu.Unlock()
+	return m.fn(turn, params)
 }
 
 func seedEvalActors(t *testing.T, env *testEnv) evalActors {
