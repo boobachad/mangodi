@@ -599,3 +599,184 @@ func TestBedrockAdapter_UnmodeledHTTP429ReturnsRateLimitError(t *testing.T) {
 	}
 	require.Equal(t, int32(4), calls.Load(), "HTTP 429 must never trip the Bedrock circuit breaker")
 }
+
+func TestOpenAIAdapter_TruncatesUpstreamErrorBodyTo512Bytes(t *testing.T) {
+	t.Cleanup(func() { assertNoGoroutineLeaks(t) })
+
+	bundle := support.NewToolBundle(support.OrderSnapshot{
+		OrderID:       uuid.New(),
+		Status:        domain.OrderStatusReady,
+		PaymentStatus: domain.PaymentStatusPaid,
+		DelayReason:   domain.DelayReasonNoNearbyRiders,
+		ETASeconds:    600,
+	})
+	logger := telemetry.NewLogger(io.Discard)
+	bigBody := strings.Repeat("e", 2048)
+
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(bigBody))
+			}))
+			defer srv.Close()
+
+			c := support.NewOpenAIClient(support.OpenAIConfig{
+				Provider: support.ProviderGroq,
+				Endpoint: srv.URL,
+				APIKey:   "test-key",
+			}, logger)
+			_, err := c.Ask(context.Background(), "Where is my order?", bundle)
+			require.Error(t, err)
+			if status == http.StatusTooManyRequests {
+				rlErr, ok := errors.AsType[*support.RateLimitError](err)
+				require.True(t, ok)
+				require.Len(t, rlErr.Body, 512)
+			} else {
+				require.Less(t, len(err.Error()), 600)
+			}
+		})
+	}
+}
+
+func TestTurn1ToolCalls_DeduplicatedAndCapped(t *testing.T) {
+	t.Cleanup(func() { assertNoGoroutineLeaks(t) })
+
+	bundle := support.NewToolBundle(support.OrderSnapshot{
+		OrderID:       uuid.New(),
+		Status:        domain.OrderStatusReady,
+		PaymentStatus: domain.PaymentStatusPaid,
+		DelayReason:   domain.DelayReasonNoNearbyRiders,
+		ETASeconds:    600,
+	})
+	logger := telemetry.NewLogger(io.Discard)
+
+	t.Run("bedrock deduplicates and caps turn 1 tool uses at 3", func(t *testing.T) {
+		var turn2Input *bedrockruntime.ConverseInput
+		var turn int
+		client := support.NewBedrockClientWithAPI(funcConverseAPI{
+			fn: func(_ context.Context, in *bedrockruntime.ConverseInput) (*bedrockruntime.ConverseOutput, error) {
+				turn++
+				if turn == 1 {
+					makeTU := func(id, name string) types.ContentBlock {
+						return &types.ContentBlockMemberToolUse{
+							Value: types.ToolUseBlock{
+								ToolUseId: aws.String(id),
+								Name:      aws.String(name),
+								Input:     document.NewLazyDocument(map[string]any{}),
+							},
+						}
+					}
+					return &bedrockruntime.ConverseOutput{
+						Output: &types.ConverseOutputMemberMessage{
+							Value: types.Message{
+								Role: types.ConversationRoleAssistant,
+								Content: []types.ContentBlock{
+									makeTU("tu_1", "get_order_state"),
+									makeTU("tu_2", "get_order_state"),
+									makeTU("tu_3", "get_dispatch_telemetry"),
+									makeTU("tu_4", "get_rider_eta"),
+									makeTU("tu_5", "extra_tool_4"),
+								},
+							},
+						},
+					}, nil
+				}
+				turn2Input = in
+				return &bedrockruntime.ConverseOutput{
+					Output: &types.ConverseOutputMemberMessage{
+						Value: types.Message{
+							Role: types.ConversationRoleAssistant,
+							Content: []types.ContentBlock{
+								&types.ContentBlockMemberToolUse{
+									Value: types.ToolUseBlock{
+										ToolUseId: aws.String("tu_final"),
+										Name:      aws.String("submit_support_answer"),
+										Input: document.NewLazyDocument(map[string]any{
+											"reported_status":       "READY",
+											"reported_delay_reason": "NO_NEARBY_RIDERS",
+											"answer":                "Your order is READY.",
+										}),
+									},
+								},
+							},
+						},
+					},
+				}, nil
+			},
+		}, "", logger)
+
+		_, err := client.Ask(context.Background(), "Where is my order?", bundle)
+		require.NoError(t, err)
+		require.NotNil(t, turn2Input)
+		require.Len(t, turn2Input.Messages, 3)
+		require.Len(t, turn2Input.Messages[1].Content, 3)
+		require.Len(t, turn2Input.Messages[2].Content, 3)
+		expectedIDs := []string{"tu_1", "tu_3", "tu_4"}
+		expectedNames := []string{"get_order_state", "get_dispatch_telemetry", "get_rider_eta"}
+		for i := range 3 {
+			tu, ok := turn2Input.Messages[1].Content[i].(*types.ContentBlockMemberToolUse)
+			require.True(t, ok)
+			tr, ok := turn2Input.Messages[2].Content[i].(*types.ContentBlockMemberToolResult)
+			require.True(t, ok)
+			require.Equal(t, expectedIDs[i], aws.ToString(tu.Value.ToolUseId))
+			require.Equal(t, expectedNames[i], aws.ToString(tu.Value.Name))
+			require.Equal(t, expectedIDs[i], aws.ToString(tr.Value.ToolUseId))
+		}
+	})
+
+	t.Run("openai deduplicates and caps turn 1 tool calls at 3", func(t *testing.T) {
+		var turn2Body []byte
+		var turn int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			turn++
+			w.Header().Set("Content-Type", "application/json")
+			if turn == 1 {
+				_, _ = w.Write([]byte(`{"model":"openai/gpt-oss-20b","choices":[{"message":{"role":"assistant","tool_calls":[` +
+					`{"id":"c1","type":"function","function":{"name":"get_order_state","arguments":"{}"}},` +
+					`{"id":"c2","type":"function","function":{"name":"get_order_state","arguments":"{}"}},` +
+					`{"id":"c3","type":"function","function":{"name":"get_dispatch_telemetry","arguments":"{}"}},` +
+					`{"id":"c4","type":"function","function":{"name":"get_rider_eta","arguments":"{}"}},` +
+					`{"id":"c5","type":"function","function":{"name":"extra_tool_4","arguments":"{}"}}` +
+					`]}}]}`))
+				return
+			}
+			turn2Body, _ = io.ReadAll(r.Body)
+			_, _ = w.Write([]byte(`{"model":"openai/gpt-oss-20b","choices":[{"message":{"role":"assistant","content":"Your order is READY."}}]}`))
+		}))
+		defer srv.Close()
+
+		c := support.NewOpenAIClient(support.OpenAIConfig{
+			Provider: support.ProviderGroq,
+			Endpoint: srv.URL,
+			APIKey:   "test-key",
+		}, logger)
+		_, err := c.Ask(context.Background(), "Where is my order?", bundle)
+		require.NoError(t, err)
+
+		var req struct {
+			Messages []struct {
+				Role       string `json:"role"`
+				ToolCallID string `json:"tool_call_id"`
+				ToolCalls  []struct {
+					ID       string `json:"id"`
+					Function struct {
+						Name string `json:"name"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"messages"`
+		}
+		require.NoError(t, json.Unmarshal(turn2Body, &req))
+		// system + user + assistant + 3 tool messages = 6
+		require.Len(t, req.Messages, 6)
+		require.Len(t, req.Messages[2].ToolCalls, 3)
+		expectedIDs := []string{"c1", "c3", "c4"}
+		expectedNames := []string{"get_order_state", "get_dispatch_telemetry", "get_rider_eta"}
+		for i := range 3 {
+			require.Equal(t, expectedIDs[i], req.Messages[2].ToolCalls[i].ID)
+			require.Equal(t, expectedNames[i], req.Messages[2].ToolCalls[i].Function.Name)
+			require.Equal(t, "tool", req.Messages[3+i].Role)
+			require.Equal(t, expectedIDs[i], req.Messages[3+i].ToolCallID)
+		}
+	})
+}
