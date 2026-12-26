@@ -57,7 +57,14 @@ func (s *simulator) fireOrder(ctx, sseCtx context.Context, idx int, sseWG *sync.
 	s.ordersByID[created.ID] = rec
 	s.mu.Unlock()
 
-	_, _ = sseCtx, sseWG
+	// Open 20 live SSE listeners verifying location_tick delivery.
+	if rec.WantSSE {
+		sseWG.Add(1)
+		go func(orderID, token string) {
+			defer sseWG.Done()
+			s.listenSSE(sseCtx, orderID, token)
+		}(created.ID, cust.Token)
+	}
 
 	// Inject forged & stale webhooks on a sample of orders (assert all 401).
 	if idx%30 == 0 {

@@ -47,6 +47,7 @@ type simulator struct {
 	seed          int64
 	runID         string
 	client        *http.Client
+	sseClient     *http.Client
 
 	actors seedActorsResponse
 
@@ -66,6 +67,7 @@ type simulator struct {
 	doubleAssignments     atomic.Int64
 	capacityViolations    atomic.Int64
 	http5xx               atomic.Int64
+	sseLocationTicks      atomic.Int64
 	forgedTotal           atomic.Int64
 	forged401             atomic.Int64
 	staleTotal            atomic.Int64
@@ -84,6 +86,7 @@ type simulator struct {
 	hijack403             atomic.Int64
 	doubleCreateTotal     atomic.Int64
 	doubleCreateOK        atomic.Int64
+	sseWireViolations     atomic.Int64
 }
 
 func main() {
@@ -128,6 +131,7 @@ func main() {
 		seed:               seed,
 		runID:              runID,
 		client:             newSimulatorHTTPClient(15 * time.Second),
+		sseClient:          newSimulatorHTTPClient(0),
 		ordersByID:         make(map[string]*orderRecord, numOrders),
 		assignedRider:      make(map[string]string, numOrders),
 		riderActiveCount:   make(map[string]int, numRiders),
