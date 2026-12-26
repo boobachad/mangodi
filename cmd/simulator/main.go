@@ -31,6 +31,15 @@ type seedActorsResponse struct {
 	Customers   []seededActor `json:"customers"`
 }
 
+type orderRecord struct {
+	ID            string
+	CustomerIdx   int
+	RestaurantIdx int
+	WantSSE       bool
+	WantRace      bool
+	WantLate      bool
+}
+
 type simulator struct {
 	baseURL       string
 	webhookSecret string
@@ -41,13 +50,26 @@ type simulator struct {
 
 	actors seedActorsResponse
 
-	mu                sync.Mutex
-	latencies         []time.Duration
-	pollLatencies     []time.Duration
-	writeLatencies    []time.Duration
-	supportLatencies  []time.Duration
-	http5xx           atomic.Int64
-	totalHTTPRequests atomic.Int64
+	mu                 sync.Mutex
+	latencies          []time.Duration
+	pollLatencies      []time.Duration
+	writeLatencies     []time.Duration
+	supportLatencies   []time.Duration
+	ordersByID         map[string]*orderRecord
+	assignedRider      map[string]string
+	riderActiveCount   map[string]int
+	lateOfferTriggered map[string]bool
+	ignoredOfferIDs    map[string]bool
+	raceOfferTriggered map[string]bool
+	completedOrders    map[string]bool
+	doubleAssignments  atomic.Int64
+	capacityViolations atomic.Int64
+	http5xx            atomic.Int64
+	lateAcceptTotal    atomic.Int64
+	lateAccept409      atomic.Int64
+	raceWinnersTotal   atomic.Int64
+	locationPingsSent  atomic.Int64
+	totalHTTPRequests  atomic.Int64
 }
 
 func main() {
@@ -86,12 +108,19 @@ func main() {
 		runID = fmt.Sprintf("seed-%d", seed)
 	}
 	sim := &simulator{
-		baseURL:       baseURL,
-		webhookSecret: webhookSecret,
-		databaseURL:   databaseURL,
-		seed:          seed,
-		runID:         runID,
-		client:        newSimulatorHTTPClient(15 * time.Second),
+		baseURL:            baseURL,
+		webhookSecret:      webhookSecret,
+		databaseURL:        databaseURL,
+		seed:               seed,
+		runID:              runID,
+		client:             newSimulatorHTTPClient(15 * time.Second),
+		ordersByID:         make(map[string]*orderRecord, numOrders),
+		assignedRider:      make(map[string]string, numOrders),
+		riderActiveCount:   make(map[string]int, numRiders),
+		lateOfferTriggered: make(map[string]bool),
+		ignoredOfferIDs:    make(map[string]bool),
+		raceOfferTriggered: make(map[string]bool),
+		completedOrders:    make(map[string]bool, numOrders),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), duration+drainTimeout+60*time.Second)
@@ -108,8 +137,9 @@ func (s *simulator) run(
 	numRiders, numRests, numCusts, numOrders int,
 	duration, drainTimeout time.Duration,
 ) error {
-	_, _, _ = numOrders, duration, drainTimeout
+	_ = drainTimeout
 	_, _, _, _ = s.webhookSecret, s.databaseURL, s.seed, s.runID
+	startTime := time.Now()
 	status, _, err := s.doJSON(ctx, http.MethodGet, "/healthz", "", nil, nil)
 	if err != nil || status != http.StatusOK {
 		return fmt.Errorf("healthz failed: status=%d err=%w", status, err)
@@ -117,6 +147,34 @@ func (s *simulator) run(
 	if err := s.seedActors(ctx, numRiders, numRests, numCusts); err != nil {
 		return err
 	}
+
+	activeRiders := int(float64(len(s.actors.Riders)) * 0.9)
+	if activeRiders < 1 {
+		activeRiders = len(s.actors.Riders)
+	}
+	bgCtx, bgCancel := context.WithCancel(ctx)
+	defer bgCancel()
+
+	var bgWG sync.WaitGroup
+	bgWG.Go(func() {
+		s.runLocationStreamer(bgCtx, activeRiders)
+	})
+	bgWG.Go(func() {
+		s.runProgressReporter(bgCtx, startTime, numOrders, duration)
+	})
+
+	var lateWG sync.WaitGroup
+	var deliveryWG sync.WaitGroup
+	for i := range activeRiders {
+		idx := i
+		bgWG.Go(func() {
+			s.runRiderPoller(ctx, bgCtx, idx, &lateWG, &deliveryWG)
+		})
+	}
+	bgCancel()
+	lateWG.Wait()
+	deliveryWG.Wait()
+	bgWG.Wait()
 	_, _, _ = s.latencyPercentiles()
 	_, _, _, _ = s.bucketPercentiles("write")
 	_ = s.http5xx.Load() + s.totalHTTPRequests.Load()
