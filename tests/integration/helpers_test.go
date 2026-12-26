@@ -1,6 +1,7 @@
 package integration_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -93,3 +94,38 @@ func (s *integrationStack) seedActors(t *testing.T, riders, restaurants, custome
 }
 
 // signWebhook computes X-Signature independently in tests (never calling production helpers).
+type sseFrame struct {
+	ID    string
+	Event string
+	Data  string
+}
+
+func readNextSSEFrame(r *bufio.Reader) (sseFrame, error) {
+	var frame sseFrame
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return sseFrame{}, err
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			if frame.Data != "" || frame.Event != "" || frame.ID != "" {
+				return frame, nil
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if val, ok := strings.CutPrefix(line, "id:"); ok {
+			frame.ID = strings.TrimSpace(val)
+		} else if val, ok := strings.CutPrefix(line, "event:"); ok {
+			frame.Event = strings.TrimSpace(val)
+		} else if val, ok := strings.CutPrefix(line, "data:"); ok {
+			if frame.Data != "" {
+				frame.Data += "\n"
+			}
+			frame.Data += strings.TrimSpace(val)
+		}
+	}
+}
