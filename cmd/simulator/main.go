@@ -1,0 +1,141 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type seededRider struct {
+	ID       string `json:"id"`
+	Token    string `json:"token"`
+	Capacity int    `json:"capacity"`
+}
+
+type seededActor struct {
+	ID    string `json:"id"`
+	Token string `json:"token"`
+}
+
+type seedActorsResponse struct {
+	Riders      []seededRider `json:"riders"`
+	Restaurants []seededActor `json:"restaurants"`
+	Customers   []seededActor `json:"customers"`
+}
+
+type simulator struct {
+	baseURL       string
+	webhookSecret string
+	databaseURL   string
+	seed          int64
+	runID         string
+	client        *http.Client
+
+	actors seedActorsResponse
+
+	mu                sync.Mutex
+	latencies         []time.Duration
+	pollLatencies     []time.Duration
+	writeLatencies    []time.Duration
+	supportLatencies  []time.Duration
+	http5xx           atomic.Int64
+	totalHTTPRequests atomic.Int64
+}
+
+func main() {
+	var (
+		baseURL       string
+		webhookSecret string
+		numOrders     int
+		numRiders     int
+		numRests      int
+		numCusts      int
+		duration      time.Duration
+		drainTimeout  time.Duration
+		databaseURL   string
+		seed          int64
+	)
+	defaultSecret := os.Getenv("PAYMENT_WEBHOOK_SECRET")
+	if defaultSecret == "" {
+		defaultSecret = "whsec_aiopen_r2_test"
+	}
+
+	flag.StringVar(&baseURL, "base-url", "http://localhost:8080", "Target Tomato API base URL")
+	flag.StringVar(&webhookSecret, "webhook-secret", defaultSecret, "HMAC webhook secret")
+	flag.IntVar(&numOrders, "orders", 300, "Total orders to fire")
+	flag.IntVar(&numRiders, "riders", 100, "Total riders to seed")
+	flag.IntVar(&numRests, "restaurants", 20, "Total restaurants to seed")
+	flag.IntVar(&numCusts, "customers", 100, "Total customers to seed")
+	flag.DurationVar(&duration, "duration", 2*time.Minute, "Burst duration over which orders are fired")
+	flag.DurationVar(&drainTimeout, "drain-timeout", 75*time.Second, "Max wait after burst for all orders to reach DELIVERED")
+	flag.StringVar(&databaseURL, "database-url", "", "Optional Postgres DSN for direct post-run SQL invariant verification")
+	flag.Int64Var(&seed, "seed", 0, "Optional deterministic run seed for reproducible run IDs")
+	flag.Parse()
+
+	baseURL = strings.TrimRight(baseURL, "/")
+	runID := strconv.FormatInt(time.Now().UnixNano(), 36)
+	if seed != 0 {
+		runID = fmt.Sprintf("seed-%d", seed)
+	}
+	sim := &simulator{
+		baseURL:       baseURL,
+		webhookSecret: webhookSecret,
+		databaseURL:   databaseURL,
+		seed:          seed,
+		runID:         runID,
+		client:        newSimulatorHTTPClient(15 * time.Second),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), duration+drainTimeout+60*time.Second)
+	err := sim.run(ctx, numRiders, numRests, numCusts, numOrders, duration, drainTimeout)
+	cancel()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[SIM FAIL] %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func (s *simulator) run(
+	ctx context.Context,
+	numRiders, numRests, numCusts, numOrders int,
+	duration, drainTimeout time.Duration,
+) error {
+	_, _, _ = numOrders, duration, drainTimeout
+	_, _, _, _ = s.webhookSecret, s.databaseURL, s.seed, s.runID
+	status, _, err := s.doJSON(ctx, http.MethodGet, "/healthz", "", nil, nil)
+	if err != nil || status != http.StatusOK {
+		return fmt.Errorf("healthz failed: status=%d err=%w", status, err)
+	}
+	if err := s.seedActors(ctx, numRiders, numRests, numCusts); err != nil {
+		return err
+	}
+	_, _, _ = s.latencyPercentiles()
+	_, _, _, _ = s.bucketPercentiles("write")
+	_ = s.http5xx.Load() + s.totalHTTPRequests.Load()
+	return nil
+}
+
+func (s *simulator) seedActors(ctx context.Context, riders, rests, custs int) error {
+	code, raw, err := s.doJSON(ctx, http.MethodPost, "/api/eval/actors", "", nil, map[string]any{
+		"riders":         riders,
+		"restaurants":    rests,
+		"customers":      custs,
+		"rider_capacity": 2,
+		"near":           map[string]float64{"lat": 12.9716, "lng": 77.5946},
+	})
+	if err != nil {
+		return err
+	}
+	if code != http.StatusCreated {
+		return fmt.Errorf("unexpected status %d: %s", code, string(raw))
+	}
+	return json.Unmarshal(raw, &s.actors)
+}

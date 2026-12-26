@@ -132,6 +132,13 @@ linters:
           - funlen
           - gochecknoglobals
           - gosec
+      - path: 'cmd/simulator/'
+        linters:
+          - cyclop
+          - gocognit
+          - funlen
+          - forbidigo
+          - gosec
       - path: 'internal/httpapi/errors\.go'
         linters:
           - gochecknoglobals
