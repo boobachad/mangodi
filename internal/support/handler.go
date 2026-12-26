@@ -466,7 +466,7 @@ func (h *Handler) tryProvider(
 		if h.logger != nil {
 			h.logger.WarnContext(parentCtx, "support provider failed, failing over",
 				slog.String("provider", name),
-				slog.String("error", err.Error()),
+				slog.String("error", truncateErrorText(err.Error(), maxProviderErrorBytes)),
 			)
 		}
 		return "", "", false
@@ -475,7 +475,7 @@ func (h *Handler) tryProvider(
 		if h.logger != nil {
 			h.logger.WarnContext(parentCtx, "support answer failed contradiction check, failing over",
 				slog.String("provider", name),
-				slog.String("error", err.Error()),
+				slog.String("error", truncateErrorText(err.Error(), maxProviderErrorBytes)),
 			)
 		}
 		return "", "", false

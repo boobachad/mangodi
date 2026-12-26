@@ -156,7 +156,19 @@ func (c *OpenAIClient) buildTurn2Request(
 	assistantMsg chatMessage,
 	tools *ToolBundle,
 ) chatRequest {
-	normalized := normalizeToolCallIDs(assistantMsg.ToolCalls)
+	filtered := make([]chatToolCall, 0, min(len(assistantMsg.ToolCalls), maxTurn1ToolCalls))
+	seenTools := make(map[string]struct{}, maxTurn1ToolCalls)
+	for _, tc := range assistantMsg.ToolCalls {
+		if _, dup := seenTools[tc.Function.Name]; dup {
+			continue
+		}
+		if len(filtered) >= maxTurn1ToolCalls {
+			break
+		}
+		seenTools[tc.Function.Name] = struct{}{}
+		filtered = append(filtered, tc)
+	}
+	normalized := normalizeToolCallIDs(filtered)
 
 	msgs := make([]chatMessage, 0, len(turn1Msgs)+1+len(normalized))
 	msgs = append(msgs, turn1Msgs...)
@@ -235,11 +247,11 @@ func (c *OpenAIClient) doChat(ctx context.Context, payload chatRequest) (chatRes
 		return chatResponse{}, &RateLimitError{
 			Provider:   c.cfg.Provider,
 			StatusCode: resp.StatusCode,
-			Body:       strings.TrimSpace(string(respBytes)),
+			Body:       truncateErrorText(string(respBytes), maxProviderErrorBytes),
 		}
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return chatResponse{}, fmt.Errorf("provider status %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+		return chatResponse{}, fmt.Errorf("provider status %d: %s", resp.StatusCode, truncateErrorText(string(respBytes), maxProviderErrorBytes))
 	}
 
 	var parsed chatResponse

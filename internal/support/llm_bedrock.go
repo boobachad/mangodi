@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/document"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 const (
@@ -124,18 +125,32 @@ func (c *BedrockClient) askModel(ctx context.Context, modelID, question string, 
 }
 
 func runBedrockToolUses(out *bedrockruntime.ConverseOutput, tools *ToolBundle) (types.Message, []types.ContentBlock, error) {
+	if out == nil || out.Output == nil {
+		return types.Message{}, nil, errors.New("bedrock turn 1 returned nil output")
+	}
 	msgMember, ok := out.Output.(*types.ConverseOutputMemberMessage)
 	if !ok {
 		return types.Message{}, nil, errors.New("bedrock turn 1 returned no assistant message")
 	}
 
-	results := make([]types.ContentBlock, 0, len(msgMember.Value.Content))
+	filteredContent := make([]types.ContentBlock, 0, min(len(msgMember.Value.Content), maxTurn1ToolCalls))
+	results := make([]types.ContentBlock, 0, maxTurn1ToolCalls)
+	seenTools := make(map[string]struct{}, maxTurn1ToolCalls)
 	for _, block := range msgMember.Value.Content {
 		tu, ok := block.(*types.ContentBlockMemberToolUse)
 		if !ok {
 			continue
 		}
-		output := tools.Execute(aws.ToString(tu.Value.Name))
+		name := aws.ToString(tu.Value.Name)
+		if _, dup := seenTools[name]; dup {
+			continue
+		}
+		if len(results) >= maxTurn1ToolCalls {
+			break
+		}
+		seenTools[name] = struct{}{}
+		filteredContent = append(filteredContent, block)
+		output := tools.Execute(name)
 		results = append(results, &types.ContentBlockMemberToolResult{
 			Value: types.ToolResultBlock{
 				ToolUseId: tu.Value.ToolUseId,
@@ -148,10 +163,17 @@ func runBedrockToolUses(out *bedrockruntime.ConverseOutput, tools *ToolBundle) (
 	if len(results) == 0 {
 		return types.Message{}, nil, errors.New("bedrock turn 1 produced no tool calls")
 	}
-	return msgMember.Value, results, nil
+	assistantMsg := types.Message{
+		Role:    msgMember.Value.Role,
+		Content: filteredContent,
+	}
+	return assistantMsg, results, nil
 }
 
 func extractBedrockSubmittedAnswer(out *bedrockruntime.ConverseOutput, modelID string) (LLMResult, error) {
+	if out == nil || out.Output == nil {
+		return LLMResult{}, errors.New("bedrock turn 2 returned nil output")
+	}
 	msgMember, ok := out.Output.(*types.ConverseOutputMemberMessage)
 	if !ok {
 		return LLMResult{}, errors.New("bedrock turn 2 returned no assistant message")
@@ -161,6 +183,9 @@ func extractBedrockSubmittedAnswer(out *bedrockruntime.ConverseOutput, modelID s
 		tu, ok := block.(*types.ContentBlockMemberToolUse)
 		if !ok || aws.ToString(tu.Value.Name) != "submit_support_answer" {
 			continue
+		}
+		if tu.Value.Input == nil {
+			return LLMResult{}, errors.New("bedrock turn 2 submit_support_answer returned nil input")
 		}
 		rawDoc, err := tu.Value.Input.MarshalSmithyDocument()
 		if err != nil {
@@ -230,7 +255,14 @@ func wrapBedrockError(op string, err error) error {
 		return &RateLimitError{
 			Provider:   ProviderBedrock,
 			StatusCode: http.StatusTooManyRequests,
-			Body:       err.Error(),
+			Body:       truncateErrorText(err.Error(), maxProviderErrorBytes),
+		}
+	}
+	if httpErr, ok := errors.AsType[*smithyhttp.ResponseError](err); ok && httpErr.HTTPStatusCode() == http.StatusTooManyRequests {
+		return &RateLimitError{
+			Provider:   ProviderBedrock,
+			StatusCode: http.StatusTooManyRequests,
+			Body:       truncateErrorText(err.Error(), maxProviderErrorBytes),
 		}
 	}
 	return fmt.Errorf("%s: %w", op, err)

@@ -22,6 +22,8 @@ const (
 	defaultCircuitOpenDuration     = 60 * time.Second
 	defaultCircuitFailureThreshold = 3
 	llmRequestTimeout              = 8 * time.Second
+	maxProviderErrorBytes          = 512
+	maxTurn1ToolCalls              = 3
 )
 
 var etaMinutesRe = regexp.MustCompile(`\b(\d+)\s*(?:-\s*(\d+)\s*)?(?:min|mins|minute|minutes)\b`)
@@ -36,6 +38,14 @@ type RateLimitError struct {
 
 func (e *RateLimitError) Error() string {
 	return fmt.Sprintf("%s rate limited (status %d): %s", e.Provider, e.StatusCode, e.Body)
+}
+
+func truncateErrorText(s string, maxBytes int) string {
+	s = strings.TrimSpace(s)
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	return s[:maxBytes]
 }
 
 func IsRateLimitError(err error) bool {
