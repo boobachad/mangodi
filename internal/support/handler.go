@@ -234,7 +234,7 @@ func (h *Handler) resolveOrderID(ctx context.Context, claims auth.Claims, rawOrd
 			SELECT id
 			FROM orders
 			WHERE customer_id = $1
-			ORDER BY created_at DESC
+			ORDER BY (status IN ('DELIVERED', 'CANCELLED')) ASC, created_at DESC
 			LIMIT 1
 		`, claims.ActorID).Scan(&recentID)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -460,7 +460,9 @@ func (h *Handler) tryProvider(
 	}
 	res, err := client.Ask(chainCtx, question, bundle)
 	if err != nil {
-		h.breaker.Trip(name)
+		if !IsRateLimitError(err) {
+			h.breaker.Trip(name)
+		}
 		if h.logger != nil {
 			h.logger.WarnContext(parentCtx, "support provider failed, failing over",
 				slog.String("provider", name),
@@ -478,6 +480,7 @@ func (h *Handler) tryProvider(
 		}
 		return "", "", false
 	}
+	h.breaker.RecordSuccess(name)
 	return res.Answer, name, true
 }
 

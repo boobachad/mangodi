@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,10 +17,31 @@ import (
 )
 
 const (
-	ProviderDeterministic      = "deterministic"
-	defaultCircuitOpenDuration = 60 * time.Second
-	llmRequestTimeout          = 8 * time.Second
+	ProviderDeterministic = "deterministic"
+
+	defaultCircuitOpenDuration     = 60 * time.Second
+	defaultCircuitFailureThreshold = 3
+	llmRequestTimeout              = 8 * time.Second
 )
+
+var etaMinutesRe = regexp.MustCompile(`\b(\d+)\s*(?:-\s*(\d+)\s*)?(?:min|mins|minute|minutes)\b`)
+
+// RateLimitError represents an upstream HTTP 429 / throttling error that should fail over
+// without tripping the provider's availability circuit breaker.
+type RateLimitError struct {
+	Provider   string
+	StatusCode int
+	Body       string
+}
+
+func (e *RateLimitError) Error() string {
+	return fmt.Sprintf("%s rate limited (status %d): %s", e.Provider, e.StatusCode, e.Body)
+}
+
+func IsRateLimitError(err error) bool {
+	_, ok := errors.AsType[*RateLimitError](err)
+	return ok
+}
 
 type OrderSnapshot struct {
 	OrderID            uuid.UUID            `json:"order_id"`
@@ -94,9 +117,11 @@ func (b *ToolBundle) Execute(name string) string {
 }
 
 type CircuitBreaker struct {
-	mu       sync.Mutex
-	openFor  time.Duration
-	openTill map[string]time.Time
+	mu        sync.Mutex
+	openFor   time.Duration
+	threshold int
+	failures  map[string]int
+	openTill  map[string]time.Time
 }
 
 func NewCircuitBreaker(openFor time.Duration) *CircuitBreaker {
@@ -104,8 +129,10 @@ func NewCircuitBreaker(openFor time.Duration) *CircuitBreaker {
 		openFor = defaultCircuitOpenDuration
 	}
 	return &CircuitBreaker{
-		openFor:  openFor,
-		openTill: make(map[string]time.Time),
+		openFor:   openFor,
+		threshold: defaultCircuitFailureThreshold,
+		failures:  make(map[string]int),
+		openTill:  make(map[string]time.Time),
 	}
 }
 
@@ -118,6 +145,7 @@ func (cb *CircuitBreaker) Allow(provider string) bool {
 	}
 	if !time.Now().Before(until) {
 		delete(cb.openTill, provider)
+		delete(cb.failures, provider)
 		return true
 	}
 	return false
@@ -126,7 +154,17 @@ func (cb *CircuitBreaker) Allow(provider string) bool {
 func (cb *CircuitBreaker) Trip(provider string) {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	cb.openTill[provider] = time.Now().Add(cb.openFor)
+	cb.failures[provider]++
+	if cb.failures[provider] >= cb.threshold {
+		cb.openTill[provider] = time.Now().Add(cb.openFor)
+		delete(cb.failures, provider)
+	}
+}
+
+func (cb *CircuitBreaker) RecordSuccess(provider string) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	delete(cb.failures, provider)
 }
 
 func VerifyAnswer(answer string, snap OrderSnapshot, reportedStatus, reportedDelayReason string) error {
@@ -140,14 +178,93 @@ func VerifyAnswer(answer string, snap OrderSnapshot, reportedStatus, reportedDel
 	if reportedDelayReason != "" && !strings.EqualFold(strings.TrimSpace(reportedDelayReason), string(snap.DelayReason)) {
 		return fmt.Errorf("reported_delay_reason %q contradicts authoritative %q", reportedDelayReason, snap.DelayReason)
 	}
-	lower := strings.ToLower(trimmed)
-	if snap.Status != domain.OrderStatusDelivered && strings.Contains(lower, "delivered") {
+	return checkProseContradictions(strings.ToLower(trimmed), snap)
+}
+
+func checkProseContradictions(lower string, snap OrderSnapshot) error {
+	if snap.Status != domain.OrderStatusDelivered &&
+		hasAffirmativePhrase(lower, []string{"already delivered", "already been delivered", "has been delivered", "was delivered", "is delivered"}) {
 		return errors.New("answer claims order is delivered")
 	}
-	if snap.Status != domain.OrderStatusCancelled && (strings.Contains(lower, "cancelled") || strings.Contains(lower, "canceled")) {
+	if snap.Status != domain.OrderStatusCancelled && hasUnnegatedTerm(lower, []string{"cancelled", "canceled"}) {
 		return errors.New("answer claims order is cancelled")
 	}
+	if snap.Status != domain.OrderStatusPickedUp && snap.Status != domain.OrderStatusDelivered &&
+		hasAffirmativePhrase(lower, []string{"already picked up", "has been picked up", "was picked up"}) {
+		return errors.New("answer claims order is picked up")
+	}
+	if snap.PaymentStatus != domain.PaymentStatusPaid &&
+		hasAffirmativePhrase(lower, []string{"already paid", "has been paid", "payment received"}) {
+		return errors.New("answer claims unpaid order is paid")
+	}
+	if isPreReadyStatus(snap.Status) &&
+		hasAffirmativePhrase(lower, []string{"is ready", "order is ready", "ready for pickup"}) {
+		return errors.New("answer claims pre-ready order is ready")
+	}
+	return checkNumericETAConsistency(lower, snap)
+}
+
+func isPreReadyStatus(status domain.OrderStatus) bool {
+	return status == domain.OrderStatusPlaced || status == domain.OrderStatusAccepted
+}
+
+func checkNumericETAConsistency(lower string, snap OrderSnapshot) error {
+	if snap.ETASeconds <= 0 ||
+		snap.Status == domain.OrderStatusDelivered ||
+		snap.Status == domain.OrderStatusCancelled {
+		return nil
+	}
+	authMin := max((snap.ETASeconds+59)/60, 1)
+	tol := max(5, authMin/2)
+	for _, m := range etaMinutesRe.FindAllStringSubmatch(lower, -1) {
+		lo, err := strconv.Atoi(m[1])
+		if err != nil {
+			continue
+		}
+		hi := lo
+		if m[2] != "" {
+			if parsedHi, hiErr := strconv.Atoi(m[2]); hiErr == nil && parsedHi >= lo {
+				hi = parsedHi
+			}
+		}
+		if authMin < lo-tol || authMin > hi+tol {
+			return fmt.Errorf("answer ETA (%d-%d min) contradicts authoritative %d min", lo, hi, authMin)
+		}
+	}
 	return nil
+}
+
+func hasAffirmativePhrase(text string, phrases []string) bool {
+	return hasUnnegatedTerm(text, phrases)
+}
+
+func hasUnnegatedTerm(text string, terms []string) bool {
+	for _, term := range terms {
+		start := 0
+		for {
+			rel := strings.Index(text[start:], term)
+			if rel < 0 {
+				break
+			}
+			pos := start + rel
+			if !isPrecededByNegation(text[:pos]) {
+				return true
+			}
+			start = pos + len(term)
+		}
+	}
+	return false
+}
+
+func isPrecededByNegation(prefix string) bool {
+	tail := strings.TrimSpace(prefix)
+	negations := []string{"not", "not yet", "not been", "hasn't", "hasn't been", "haven't", "haven't been", "never", "isn't", "wasn't", "won't be", "without"}
+	for _, neg := range negations {
+		if strings.HasSuffix(tail, neg) {
+			return true
+		}
+	}
+	return false
 }
 
 func RenderDeterministicAnswer(snap OrderSnapshot) string {

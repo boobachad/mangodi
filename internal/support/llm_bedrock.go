@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -90,7 +91,7 @@ func (c *BedrockClient) askModel(ctx context.Context, modelID, question string, 
 		},
 	})
 	if err != nil {
-		return LLMResult{}, fmt.Errorf("bedrock turn 1 converse: %w", err)
+		return LLMResult{}, wrapBedrockError("bedrock turn 1 converse", err)
 	}
 
 	assistantMsg, toolResults, err := runBedrockToolUses(turn1Out, tools)
@@ -116,7 +117,7 @@ func (c *BedrockClient) askModel(ctx context.Context, modelID, question string, 
 		},
 	})
 	if err != nil {
-		return LLMResult{}, fmt.Errorf("bedrock turn 2 converse: %w", err)
+		return LLMResult{}, wrapBedrockError("bedrock turn 2 converse", err)
 	}
 
 	return extractBedrockSubmittedAnswer(turn2Out, modelID)
@@ -222,4 +223,15 @@ func bedrockSubmitTool() types.Tool {
 			InputSchema: &types.ToolInputSchemaMemberJson{Value: schema},
 		},
 	}
+}
+
+func wrapBedrockError(op string, err error) error {
+	if _, ok := errors.AsType[*types.ThrottlingException](err); ok {
+		return &RateLimitError{
+			Provider:   ProviderBedrock,
+			StatusCode: http.StatusTooManyRequests,
+			Body:       err.Error(),
+		}
+	}
+	return fmt.Errorf("%s: %w", op, err)
 }

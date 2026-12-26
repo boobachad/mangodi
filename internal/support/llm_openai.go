@@ -231,6 +231,13 @@ func (c *OpenAIClient) doChat(ctx context.Context, payload chatRequest) (chatRes
 	if err != nil {
 		return chatResponse{}, fmt.Errorf("read chat response: %w", err)
 	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return chatResponse{}, &RateLimitError{
+			Provider:   c.cfg.Provider,
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(respBytes)),
+		}
+	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return chatResponse{}, fmt.Errorf("provider status %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
 	}
