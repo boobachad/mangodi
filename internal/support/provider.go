@@ -17,6 +17,7 @@ import (
 const (
 	ProviderDeterministic      = "deterministic"
 	defaultCircuitOpenDuration = 60 * time.Second
+	llmRequestTimeout          = 8 * time.Second
 )
 
 type OrderSnapshot struct {
@@ -173,4 +174,8 @@ func RenderDeterministicAnswer(snap OrderSnapshot) string {
 		return fmt.Sprintf("Your order is %s and on track. Estimated delivery is about %d minutes.", snap.Status, etaMin)
 	}
 	return fmt.Sprintf("Your order is currently %s. Estimated delivery is about %d minutes.", snap.Status, etaMin)
+}
+
+func supportSystemPrompt() string {
+	return "You are Tomato delivery support. Use only the provided read-only tool outputs. Never invent status, ETA, or reasons. Keep answers concise (1-2 sentences)."
 }
