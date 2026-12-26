@@ -163,6 +163,7 @@ func TestRateLimiter_HumaMiddleware_PerActorIsolationHeadersAndExemptions(t *tes
 	registerOK("test-orders", http.MethodGet, "/api/orders")
 	registerOK("test-location", http.MethodPost, "/api/riders/{id}/location")
 	registerOK("test-support", http.MethodPost, "/api/support/ask")
+	registerOK("test-eval-actors", http.MethodPost, "/api/eval/actors")
 	registerOK("test-webhook", http.MethodPost, "/api/payments/webhook")
 
 	actorA := uuid.New()
@@ -217,6 +218,7 @@ func TestRateLimiter_HumaMiddleware_PerActorIsolationHeadersAndExemptions(t *tes
 	require.Equal(t, http.StatusTooManyRequests, doReq(http.MethodPost, locPath, tokenA).Code)
 
 	for range 5 {
+		require.Equal(t, http.StatusOK, doReq(http.MethodPost, "/api/eval/actors", tokenA).Code)
 		require.Equal(t, http.StatusOK, doReq(http.MethodPost, "/api/payments/webhook", tokenA).Code)
 		require.Equal(t, http.StatusOK, doReq(http.MethodGet, "/healthz", tokenA).Code)
 	}

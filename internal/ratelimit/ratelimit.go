@@ -220,7 +220,8 @@ func (l *Limiter) classifyRoute(path string) (string, int) {
 
 func isExemptPath(path string) bool {
 	switch path {
-	case "/", "/healthz", "/readyz", "/docs", "/openapi.yaml", "/openapi.json", "/api/payments/webhook":
+	case "/", "/healthz", "/readyz", "/docs", "/openapi.yaml", "/openapi.json",
+		"/api/eval/actors", "/api/eval/metrics", "/api/payments/webhook":
 		return true
 	default:
 		return false

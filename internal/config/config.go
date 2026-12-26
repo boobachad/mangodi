@@ -33,6 +33,7 @@ type Config struct {
 	RedisURL             string
 	JWTSecret            string
 	PaymentWebhookSecret string
+	EnableEvalHooks      bool
 	RateLimitAPIRPM      int
 	OriginVerifySecret   string
 	LLMChain             []string
@@ -42,6 +43,11 @@ type Config struct {
 }
 
 func Load() (Config, error) {
+	enableEval, err := parseBoolEnv("ENABLE_EVAL_HOOKS", false)
+	if err != nil {
+		return Config{}, err
+	}
+
 	rpm, err := parsePositiveIntEnv("RATE_LIMIT_API_RPM", defaultRateLimitAPIRPM)
 	if err != nil {
 		return Config{}, err
@@ -54,6 +60,7 @@ func Load() (Config, error) {
 		RedisURL:             strings.TrimSpace(os.Getenv("REDIS_URL")),
 		JWTSecret:            strings.TrimSpace(os.Getenv("JWT_SECRET")),
 		PaymentWebhookSecret: strings.TrimSpace(os.Getenv("PAYMENT_WEBHOOK_SECRET")),
+		EnableEvalHooks:      enableEval,
 		RateLimitAPIRPM:      rpm,
 		OriginVerifySecret:   strings.TrimSpace(os.Getenv("ORIGIN_VERIFY_SECRET")),
 		LLMChain:             parseChain(envOrDefault("LLM_CHAIN", defaultLLMChain)),
@@ -82,7 +89,7 @@ func (c Config) validate() error {
 	return c.validateJWTSecret()
 }
 
-// LogValue redacts credentials and DSNs when Config is logged via slog.
+// LogValue implements slog.LogValuer so logging a Config never leaks credentials or DSNs.
 func (c Config) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("app_env", c.AppEnv),
@@ -91,6 +98,7 @@ func (c Config) LogValue() slog.Value {
 		slog.String("redis_url", redactSecret(c.RedisURL)),
 		slog.String("jwt_secret", redactSecret(c.JWTSecret)),
 		slog.String("payment_webhook_secret", redactSecret(c.PaymentWebhookSecret)),
+		slog.Bool("enable_eval_hooks", c.EnableEvalHooks),
 		slog.Int("rate_limit_api_rpm", c.RateLimitAPIRPM),
 		slog.String("origin_verify_secret", redactSecret(c.OriginVerifySecret)),
 		slog.Any("llm_chain", c.LLMChain),
@@ -148,6 +156,18 @@ func envOrDefault(key, fallback string) string {
 		return fallback
 	}
 	return val
+}
+
+func parseBoolEnv(key string, fallback bool) (bool, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	b, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("%s must be a valid boolean: %w", key, err)
+	}
+	return b, nil
 }
 
 func parsePositiveIntEnv(key string, fallback int) (int, error) {

@@ -20,6 +20,7 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("DATABASE_URL", testDBURL)
 	t.Setenv("REDIS_URL", testRedisURL)
 	t.Setenv("JWT_SECRET", "test_jwt_secret_at_least_32_bytes_long")
+	t.Setenv("ENABLE_EVAL_HOOKS", "")
 	t.Setenv("RATE_LIMIT_API_RPM", "")
 	t.Setenv("ORIGIN_VERIFY_SECRET", "")
 	t.Setenv("LLM_CHAIN", "")
@@ -28,6 +29,7 @@ func TestLoadDefaults(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "production", cfg.AppEnv)
 	assert.Equal(t, "8080", cfg.Port)
+	assert.False(t, cfg.EnableEvalHooks)
 	assert.Equal(t, 600, cfg.RateLimitAPIRPM)
 	assert.Empty(t, cfg.OriginVerifySecret)
 	assert.Equal(t, []string{"deterministic"}, cfg.LLMChain)
@@ -43,6 +45,7 @@ func TestLoadRequiresCoreEnvVarsAndValidTypes(t *testing.T) {
 		t.Setenv("REDIS_URL", testRedisURL)
 		t.Setenv("JWT_SECRET", "test_jwt_secret_at_least_32_bytes_long")
 		t.Setenv("RATE_LIMIT_API_RPM", "600")
+		t.Setenv("ENABLE_EVAL_HOOKS", "false")
 	}
 
 	t.Run("missing DATABASE_URL", func(t *testing.T) {
@@ -56,6 +59,12 @@ func TestLoadRequiresCoreEnvVarsAndValidTypes(t *testing.T) {
 		t.Setenv("JWT_SECRET", "")
 		_, err := config.Load()
 		require.ErrorContains(t, err, "JWT_SECRET is required")
+	})
+	t.Run("invalid ENABLE_EVAL_HOOKS", func(t *testing.T) {
+		setValidBase(t)
+		t.Setenv("ENABLE_EVAL_HOOKS", "ture")
+		_, err := config.Load()
+		require.ErrorContains(t, err, "ENABLE_EVAL_HOOKS must be a valid boolean")
 	})
 	t.Run("invalid RATE_LIMIT_API_RPM", func(t *testing.T) {
 		setValidBase(t)
@@ -79,8 +88,10 @@ func TestLoadParsesLLMChain(t *testing.T) {
 	t.Setenv("REDIS_URL", testRedisURL)
 	t.Setenv("JWT_SECRET", "test_jwt_secret_at_least_32_bytes_long")
 	t.Setenv("LLM_CHAIN", " Bedrock , groq ")
+	t.Setenv("ENABLE_EVAL_HOOKS", "true")
 
 	cfg, err := config.Load()
 	require.NoError(t, err)
+	assert.True(t, cfg.EnableEvalHooks)
 	assert.Equal(t, []string{"bedrock", "groq"}, cfg.LLMChain)
 }
