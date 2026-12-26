@@ -270,11 +270,19 @@ func isPrecededByNegation(prefix string) bool {
 	tail := strings.TrimSpace(prefix)
 	negations := []string{"not", "not yet", "not been", "hasn't", "hasn't been", "haven't", "haven't been", "never", "isn't", "wasn't", "won't be", "without"}
 	for _, neg := range negations {
-		if strings.HasSuffix(tail, neg) {
+		before, ok := strings.CutSuffix(tail, neg)
+		if !ok {
+			continue
+		}
+		if before == "" || !isWordChar(before[len(before)-1]) {
 			return true
 		}
 	}
 	return false
+}
+
+func isWordChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
 func RenderDeterministicAnswer(snap OrderSnapshot) string {

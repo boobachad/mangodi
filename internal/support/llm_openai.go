@@ -20,6 +20,8 @@ const (
 
 	openAIMaxCompletionTokens = 512
 	openAIMaxRespBytes        = 256 * 1024
+	openAIMaxIdleConnsPerHost = 16
+	openAIMaxConnsPerHost     = 32
 	openAIDrainBytes          = 4096
 )
 
@@ -49,8 +51,23 @@ func NewOpenAIClient(cfg OpenAIConfig, logger *slog.Logger) *OpenAIClient {
 	}
 	return &OpenAIClient{
 		cfg:    cfg,
-		http:   &http.Client{Timeout: llmRequestTimeout},
+		http:   newOpenAIHTTPClient(),
 		logger: logger,
+	}
+}
+
+func newOpenAIHTTPClient() *http.Client {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok || base == nil {
+		base = &http.Transport{}
+	}
+	tr := base.Clone()
+	tr.MaxIdleConnsPerHost = openAIMaxIdleConnsPerHost
+	tr.MaxConnsPerHost = openAIMaxConnsPerHost
+	tr.ResponseHeaderTimeout = llmRequestTimeout
+	return &http.Client{
+		Timeout:   llmRequestTimeout,
+		Transport: tr,
 	}
 }
 
