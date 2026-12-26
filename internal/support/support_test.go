@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -15,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/document"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -423,4 +427,175 @@ func TestOpenAIAdapter_GroqRules(t *testing.T) {
 		require.NoError(t, json.Unmarshal(captured, &raw))
 		require.Equal(t, false, raw["include_reasoning"])
 	})
+}
+
+type funcConverseAPI struct {
+	fn func(ctx context.Context, params *bedrockruntime.ConverseInput) (*bedrockruntime.ConverseOutput, error)
+}
+
+func (f funcConverseAPI) Converse(ctx context.Context, params *bedrockruntime.ConverseInput, _ ...func(*bedrockruntime.Options)) (*bedrockruntime.ConverseOutput, error) {
+	return f.fn(ctx, params)
+}
+
+func TestBedrockAdapter_NilOutputAndNilInputReturnError(t *testing.T) {
+	t.Cleanup(func() { assertNoGoroutineLeaks(t) })
+
+	bundle := support.NewToolBundle(support.OrderSnapshot{
+		OrderID:       uuid.New(),
+		Status:        domain.OrderStatusReady,
+		PaymentStatus: domain.PaymentStatusPaid,
+		DelayReason:   domain.DelayReasonNoNearbyRiders,
+		ETASeconds:    600,
+	})
+	logger := telemetry.NewLogger(io.Discard)
+
+	t.Run("turn 1 returns nil ConverseOutput", func(t *testing.T) {
+		client := support.NewBedrockClientWithAPI(funcConverseAPI{
+			fn: func(context.Context, *bedrockruntime.ConverseInput) (*bedrockruntime.ConverseOutput, error) {
+				var nilOut *bedrockruntime.ConverseOutput
+				return nilOut, nil
+			},
+		}, "", logger)
+		_, err := client.Ask(context.Background(), "Where is my order?", bundle)
+		require.Error(t, err)
+	})
+
+	t.Run("turn 1 returns nil Output field", func(t *testing.T) {
+		client := support.NewBedrockClientWithAPI(funcConverseAPI{
+			fn: func(context.Context, *bedrockruntime.ConverseInput) (*bedrockruntime.ConverseOutput, error) {
+				return &bedrockruntime.ConverseOutput{Output: nil}, nil
+			},
+		}, "", logger)
+		_, err := client.Ask(context.Background(), "Where is my order?", bundle)
+		require.Error(t, err)
+	})
+
+	turn1OK := &bedrockruntime.ConverseOutput{
+		Output: &types.ConverseOutputMemberMessage{
+			Value: types.Message{
+				Role: types.ConversationRoleAssistant,
+				Content: []types.ContentBlock{
+					&types.ContentBlockMemberToolUse{
+						Value: types.ToolUseBlock{
+							ToolUseId: aws.String("tu_1"),
+							Name:      aws.String("get_order_state"),
+							Input:     document.NewLazyDocument(map[string]any{}),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	t.Run("turn 2 returns nil ConverseOutput", func(t *testing.T) {
+		var turn int
+		client := support.NewBedrockClientWithAPI(funcConverseAPI{
+			fn: func(context.Context, *bedrockruntime.ConverseInput) (*bedrockruntime.ConverseOutput, error) {
+				turn++
+				if turn == 1 {
+					return turn1OK, nil
+				}
+				var nilOut *bedrockruntime.ConverseOutput
+				return nilOut, nil
+			},
+		}, "", logger)
+		_, err := client.Ask(context.Background(), "Where is my order?", bundle)
+		require.Error(t, err)
+	})
+
+	t.Run("turn 2 submit_support_answer has nil Input", func(t *testing.T) {
+		var turn int
+		client := support.NewBedrockClientWithAPI(funcConverseAPI{
+			fn: func(context.Context, *bedrockruntime.ConverseInput) (*bedrockruntime.ConverseOutput, error) {
+				turn++
+				if turn == 1 {
+					return turn1OK, nil
+				}
+				return &bedrockruntime.ConverseOutput{
+					Output: &types.ConverseOutputMemberMessage{
+						Value: types.Message{
+							Role: types.ConversationRoleAssistant,
+							Content: []types.ContentBlock{
+								&types.ContentBlockMemberToolUse{
+									Value: types.ToolUseBlock{
+										ToolUseId: aws.String("tu_2"),
+										Name:      aws.String("submit_support_answer"),
+										Input:     nil,
+									},
+								},
+							},
+						},
+					},
+				}, nil
+			},
+		}, "", logger)
+		_, err := client.Ask(context.Background(), "Where is my order?", bundle)
+		require.Error(t, err)
+	})
+}
+
+func TestBedrockAdapter_UnmodeledHTTP429ReturnsRateLimitError(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	t.Cleanup(func() { assertNoGoroutineLeaks(t) })
+
+	env := setupDBEnv(t)
+	custID := seedUser(t, env, domain.RoleCustomer, "Asha")
+	restID := seedRestaurant(t, env)
+	orderID := uuid.New()
+	_, err := env.pools.API.Exec(context.Background(), `
+		INSERT INTO orders (id, customer_id, restaurant_id, status, payment_status, total_scaled, items, dropoff_lat, dropoff_lng, event_seq, ready_at)
+		VALUES ($1, $2, $3, 'READY', 'PAID', 20000, '[]'::jsonb, 26.9200, 75.7900, 2, clock_timestamp())
+	`, orderID, custID, restID)
+	require.NoError(t, err)
+
+	bundle := support.NewToolBundle(support.OrderSnapshot{
+		OrderID:       orderID,
+		Status:        domain.OrderStatusReady,
+		PaymentStatus: domain.PaymentStatusPaid,
+		DelayReason:   domain.DelayReasonNoNearbyRiders,
+		ETASeconds:    600,
+	})
+	logger := telemetry.NewLogger(io.Discard)
+	bigErr := errors.New(strings.Repeat("x", 2048))
+
+	var calls atomic.Int32
+	client := support.NewBedrockClientWithAPI(funcConverseAPI{
+		fn: func(context.Context, *bedrockruntime.ConverseInput) (*bedrockruntime.ConverseOutput, error) {
+			calls.Add(1)
+			return nil, &smithyhttp.ResponseError{
+				Response: &smithyhttp.Response{
+					Response: &http.Response{StatusCode: http.StatusTooManyRequests},
+				},
+				Err: bigErr,
+			}
+		},
+	}, "", logger)
+
+	// Direct adapter check: unmodeled HTTP 429 maps to *RateLimitError with exact 512B body.
+	_, directErr := client.Ask(context.Background(), "Where is my order?", bundle)
+	require.Error(t, directErr)
+	require.True(t, support.IsRateLimitError(directErr))
+	rlErr, ok := errors.AsType[*support.RateLimitError](directErr)
+	require.True(t, ok)
+	require.Equal(t, http.StatusTooManyRequests, rlErr.StatusCode)
+	require.Len(t, rlErr.Body, 512)
+
+	// Handler failover check: 4 consecutive HTTP 429s must fail over to deterministic without tripping the breaker.
+	calls.Store(0)
+	srv := httpapi.NewServer(httpapi.Deps{Logger: logger, Auth: env.authSvc, Metrics: env.metrics})
+	h := support.NewHandler(env.pools.API, env.authSvc, stubLocator{}, []support.ChatClient{client}, env.metrics, logger)
+	h.Register(srv.API)
+
+	tok, err := env.authSvc.IssueToken(custID, domain.RoleCustomer, time.Hour)
+	require.NoError(t, err)
+	for range 4 {
+		body := []byte(`{"order_id":"` + orderID.String() + `","question":"Where is my order?"}`)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/support/ask", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+	}
+	require.Equal(t, int32(4), calls.Load(), "HTTP 429 must never trip the Bedrock circuit breaker")
 }
