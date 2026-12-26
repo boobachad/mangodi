@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/boobachad/mangodi/internal/domain"
@@ -216,4 +218,210 @@ func TestOrdersAliasesNumericTotalAndLifecycleGuards(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "READY", dbStatus)
 	require.Nil(t, dbRider)
+}
+
+func TestOrdersIdempotency20WayRace(t *testing.T) {
+	stack := startStack(t, stackOpts{startRiver: false})
+	defer stack.closeAndAssertNoLeaks(t)
+
+	actors := stack.seedActors(t, 0, 1, 1, 2, 12.9716, 77.5946)
+	payload := map[string]any{
+		"restaurant_id": actors.Restaurants[0].ID.String(),
+		"items":         []map[string]any{{"name": "biryani", "qty": 1, "price": 320}},
+		"total":         320,
+		"dropoff":       map[string]float64{"lat": 12.98, "lng": 77.60},
+	}
+
+	const workers = 20
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	ids := make([]string, workers)
+	codes := make([]int, workers)
+
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			code, _, raw, reqErr := stack.doJSONErr(t.Context(), http.MethodPost, "/api/orders", actors.Customers[0].Token, map[string]string{
+				"Idempotency-Key": "race-idem-key-20",
+			}, payload)
+			assert.NoError(t, reqErr)
+			codes[idx] = code
+			var out struct {
+				ID string `json:"id"`
+			}
+			if json.Unmarshal(raw, &out) == nil {
+				ids[idx] = out.ID
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i := range workers {
+		require.Equal(t, http.StatusCreated, codes[i])
+		require.NotEmpty(t, ids[i])
+		require.Equal(t, ids[0], ids[i], "all 20 idempotent replays must return identical order id")
+	}
+
+	// Verify persisted DB count == 1.
+	var orderCount, idemCount int
+	require.NoError(t, stack.pools.API.QueryRow(t.Context(), `SELECT COUNT(*) FROM orders`).Scan(&orderCount))
+	require.NoError(t, stack.pools.API.QueryRow(t.Context(), `SELECT COUNT(*) FROM idempotency_keys`).Scan(&idemCount))
+	require.Equal(t, 1, orderCount)
+	require.Equal(t, 1, idemCount)
+
+	// Reusing the same Idempotency-Key with a different payload must return 422 IDEMPOTENCY_MISMATCH.
+	diffPayload := map[string]any{
+		"restaurant_id": actors.Restaurants[0].ID.String(),
+		"items":         []map[string]any{{"name": "biryani", "qty": 2, "price": 320}},
+		"total":         640,
+		"dropoff":       map[string]float64{"lat": 12.98, "lng": 77.60},
+	}
+	code, _, raw := stack.doJSON(t, http.MethodPost, "/api/orders", actors.Customers[0].Token, map[string]string{
+		"Idempotency-Key": "race-idem-key-20",
+	}, diffPayload)
+	require.Equal(t, http.StatusUnprocessableEntity, code)
+	var mismatchErr apiErrorEnvelope
+	require.NoError(t, json.Unmarshal(raw, &mismatchErr))
+	require.Equal(t, "IDEMPOTENCY_MISMATCH", mismatchErr.Error.Code)
+}
+
+func TestPaymentsWebhookSecurityAndConcurrentDuplicates(t *testing.T) {
+	stack := startStack(t, stackOpts{startRiver: false})
+	defer stack.closeAndAssertNoLeaks(t)
+
+	actors := stack.seedActors(t, 0, 1, 1, 2, 12.9716, 77.5946)
+
+	// Malformed JSON with forged signature -> 401 BEFORE JSON parsing.
+	code, _, _ := stack.doJSON(t, http.MethodPost, "/api/payments/webhook", "", map[string]string{
+		"X-Signature": fmt.Sprintf("t=%d,v1=deadbeef", time.Now().Unix()),
+	}, []byte(`{malformed-json`))
+	require.Equal(t, http.StatusUnauthorized, code)
+
+	// Valid HMAC with stale timestamp (301s old) -> 401 WEBHOOK_TIMESTAMP_EXPIRED.
+	staleBody := []byte(`{"id":"evt-stale","type":"payment.succeeded","data":{"order_id":"00000000-0000-0000-0000-000000000001","amount":100}}`)
+	staleSig := signWebhook(testWebhookSecret, time.Now().Unix()-301, staleBody)
+	code, _, raw := stack.doJSON(t, http.MethodPost, "/api/payments/webhook", "", map[string]string{"X-Signature": staleSig}, staleBody)
+	require.Equal(t, http.StatusUnauthorized, code)
+	var staleErr apiErrorEnvelope
+	require.NoError(t, json.Unmarshal(raw, &staleErr))
+	require.Equal(t, "WEBHOOK_TIMESTAMP_EXPIRED", staleErr.Error.Code)
+
+	// Valid HMAC for missing order_id -> 404 NOT_FOUND (SQLSTATE 23503 mapped, zero 500).
+	missingBody := []byte(fmt.Sprintf(`{"id":"evt-missing","type":"payment.succeeded","data":{"order_id":"%s","amount":100}}`, uuid.New().String()))
+	missingSig := signWebhook(testWebhookSecret, time.Now().Unix(), missingBody)
+	code, _, raw = stack.doJSON(t, http.MethodPost, "/api/payments/webhook", "", map[string]string{"X-Signature": missingSig}, missingBody)
+	require.Equal(t, http.StatusNotFound, code)
+	var notFoundErr apiErrorEnvelope
+	require.NoError(t, json.Unmarshal(raw, &notFoundErr))
+	require.Equal(t, "NOT_FOUND", notFoundErr.Error.Code)
+
+	// Create real order and fire 10 concurrent duplicate webhooks behind start barrier.
+	code, _, orderRaw := stack.doJSON(t, http.MethodPost, "/api/orders", actors.Customers[0].Token, map[string]string{
+		"Idempotency-Key": "wh-dup-order",
+	}, map[string]any{
+		"restaurant_id": actors.Restaurants[0].ID.String(),
+		"items":         []map[string]any{{"name": "poha", "qty": 1, "price": 90}},
+		"total":         90,
+		"dropoff":       map[string]float64{"lat": 12.98, "lng": 77.60},
+	})
+	require.Equal(t, http.StatusCreated, code)
+	var created struct {
+		ID string `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal(orderRaw, &created))
+
+	validBody := []byte(fmt.Sprintf(`{"id":"evt-dup-1","type":"payment.succeeded","data":{"order_id":"%s","amount":90}}`, created.ID))
+	validSig := signWebhook(testWebhookSecret, time.Now().Unix(), validBody)
+
+	const dupWorkers = 10
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	dupCodes := make([]int, dupWorkers)
+	for i := range dupWorkers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			c, _, _, reqErr := stack.doJSONErr(t.Context(), http.MethodPost, "/api/payments/webhook", "", map[string]string{"X-Signature": validSig}, validBody)
+			assert.NoError(t, reqErr)
+			dupCodes[idx] = c
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i := range dupWorkers {
+		assert.Equal(t, http.StatusOK, dupCodes[i])
+	}
+
+	var payEventCount, orderEventSeq int
+	var payStatus string
+	require.NoError(t, stack.pools.API.QueryRow(t.Context(), `SELECT COUNT(*) FROM payment_events WHERE event_id = 'evt-dup-1'`).Scan(&payEventCount))
+	require.NoError(t, stack.pools.API.QueryRow(t.Context(), `SELECT payment_status, event_seq FROM orders WHERE id = $1`, created.ID).Scan(&payStatus, &orderEventSeq))
+	require.Equal(t, 1, payEventCount)
+	require.Equal(t, "PAID", payStatus)
+	require.Equal(t, 2, orderEventSeq, "ORDER_PLACED=1, PAYMENT_SUCCEEDED=2")
+}
+
+func TestConcurrentWebhookVsCancel(t *testing.T) {
+	stack := startStack(t, stackOpts{startRiver: false})
+	defer stack.closeAndAssertNoLeaks(t)
+
+	actors := stack.seedActors(t, 0, 1, 1, 2, 12.9716, 77.5946)
+	const iterations = 25
+
+	for i := range iterations {
+		code, _, raw := stack.doJSON(t, http.MethodPost, "/api/orders", actors.Customers[0].Token, map[string]string{
+			"Idempotency-Key": fmt.Sprintf("wh-cancel-race-%d", i),
+		}, map[string]any{
+			"restaurant_id": actors.Restaurants[0].ID.String(),
+			"items":         []map[string]any{{"name": "dosa", "qty": 1, "price": 120}},
+			"total":         120,
+			"dropoff":       map[string]float64{"lat": 12.98, "lng": 77.60},
+		})
+		require.Equal(t, http.StatusCreated, code, string(raw))
+		var created struct {
+			ID string `json:"id"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &created))
+
+		whBody := []byte(fmt.Sprintf(`{"id":"evt-cancel-race-%d","type":"payment.succeeded","data":{"order_id":"%s","amount":120}}`, i, created.ID))
+		whSig := signWebhook(testWebhookSecret, time.Now().Unix(), whBody)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var whCode, cancelCode int
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			c, _, _, err := stack.doJSONErr(t.Context(), http.MethodPost, "/api/payments/webhook", "", map[string]string{"X-Signature": whSig}, whBody)
+			assert.NoError(t, err)
+			whCode = c
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			c, _, _, err := stack.doJSONErr(t.Context(), http.MethodPost, fmt.Sprintf("/api/orders/%s/status", created.ID),
+				actors.Customers[0].Token, nil, map[string]string{"status": "CANCELLED"})
+			assert.NoError(t, err)
+			cancelCode = c
+		}()
+		close(start)
+		wg.Wait()
+
+		require.Equal(t, http.StatusOK, whCode)
+		require.Equal(t, http.StatusOK, cancelCode)
+
+		var status, payStatus string
+		var payEvents int
+		require.NoError(t, stack.pools.API.QueryRow(t.Context(), `SELECT status, payment_status FROM orders WHERE id = $1`, created.ID).Scan(&status, &payStatus))
+		require.NoError(t, stack.pools.API.QueryRow(t.Context(), `SELECT COUNT(*) FROM payment_events WHERE order_id = $1`, created.ID).Scan(&payEvents))
+		require.Equal(t, "CANCELLED", status)
+		require.Equal(t, "REFUND_REQUIRED", payStatus)
+		require.Equal(t, 1, payEvents)
+	}
 }
