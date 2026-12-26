@@ -425,3 +425,176 @@ func TestConcurrentWebhookVsCancel(t *testing.T) {
 		require.Equal(t, 1, payEvents)
 	}
 }
+
+func TestConcurrentConflictingIdempotencyKey(t *testing.T) {
+	stack := startStack(t, stackOpts{startRiver: false})
+	defer stack.closeAndAssertNoLeaks(t)
+
+	actors := stack.seedActors(t, 0, 1, 1, 2, 12.9716, 77.5946)
+	payloadA := map[string]any{
+		"restaurant_id": actors.Restaurants[0].ID.String(),
+		"items":         []map[string]any{{"name": "biryani", "qty": 1, "price": 320}},
+		"total":         320,
+		"dropoff":       map[string]float64{"lat": 12.98, "lng": 77.60},
+	}
+	payloadB := map[string]any{
+		"restaurant_id": actors.Restaurants[0].ID.String(),
+		"items":         []map[string]any{{"name": "biryani", "qty": 2, "price": 320}},
+		"total":         640,
+		"dropoff":       map[string]float64{"lat": 12.98, "lng": 77.60},
+	}
+
+	const totalWorkers = 20
+	codes := make([]int, totalWorkers)
+	ids := make([]string, totalWorkers)
+	errCodes := make([]string, totalWorkers)
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range totalWorkers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			payload := payloadA
+			if idx >= 10 {
+				payload = payloadB
+			}
+			<-start
+			c, _, raw, err := stack.doJSONErr(t.Context(), http.MethodPost, "/api/orders", actors.Customers[0].Token, map[string]string{
+				"Idempotency-Key": "conflict-race-key-20",
+			}, payload)
+			assert.NoError(t, err)
+			codes[idx] = c
+			if c == http.StatusCreated {
+				var out struct {
+					ID string `json:"id"`
+				}
+				if json.Unmarshal(raw, &out) == nil {
+					ids[idx] = out.ID
+				}
+			} else {
+				var env apiErrorEnvelope
+				if json.Unmarshal(raw, &env) == nil {
+					errCodes[idx] = env.Error.Code
+				}
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	createdCount, mismatchCount := 0, 0
+	var winningID string
+	for i := range totalWorkers {
+		switch codes[i] {
+		case http.StatusCreated:
+			createdCount++
+			if winningID == "" {
+				winningID = ids[i]
+			}
+			require.Equal(t, winningID, ids[i])
+		case http.StatusUnprocessableEntity:
+			mismatchCount++
+			require.Equal(t, "IDEMPOTENCY_MISMATCH", errCodes[i])
+		default:
+			t.Fatalf("unexpected HTTP status %d", codes[i])
+		}
+	}
+	require.Equal(t, 10, createdCount)
+	require.Equal(t, 10, mismatchCount)
+
+	var orderCount int
+	require.NoError(t, stack.pools.API.QueryRow(t.Context(), `SELECT COUNT(*) FROM orders`).Scan(&orderCount))
+	require.Equal(t, 1, orderCount)
+}
+
+func TestConcurrentWebhookContention(t *testing.T) {
+	stack := startStack(t, stackOpts{startRiver: false})
+	defer stack.closeAndAssertNoLeaks(t)
+
+	actors := stack.seedActors(t, 0, 1, 1, 2, 12.9716, 77.5946)
+	createOrder := func(key string) string {
+		code, _, raw := stack.doJSON(t, http.MethodPost, "/api/orders", actors.Customers[0].Token, map[string]string{
+			"Idempotency-Key": key,
+		}, map[string]any{
+			"restaurant_id": actors.Restaurants[0].ID.String(),
+			"items":         []map[string]any{{"name": "idli", "qty": 1, "price": 100}},
+			"total":         100,
+			"dropoff":       map[string]float64{"lat": 12.98, "lng": 77.60},
+		})
+		require.Equal(t, http.StatusCreated, code, string(raw))
+		var out struct {
+			ID string `json:"id"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &out))
+		return out.ID
+	}
+
+	// Part 1: 20 parallel distinct event_ids on 1 order -> 1 applied, 19 duplicate:true, 1 payment_events row.
+	order1 := createOrder("wh-contention-distinct")
+	const n = 20
+	dups := make([]bool, n)
+	start1 := make(chan struct{})
+	var wg1 sync.WaitGroup
+	for i := range n {
+		wg1.Add(1)
+		go func(idx int) {
+			defer wg1.Done()
+			body := []byte(fmt.Sprintf(`{"id":"evt-distinct-%d","type":"payment.succeeded","data":{"order_id":"%s","amount":100}}`, idx, order1))
+			sig := signWebhook(testWebhookSecret, time.Now().Unix(), body)
+			<-start1
+			c, _, raw, err := stack.doJSONErr(t.Context(), http.MethodPost, "/api/payments/webhook", "", map[string]string{"X-Signature": sig}, body)
+			assert.NoError(t, err)
+			assert.Equal(t, http.StatusOK, c)
+			var resp struct {
+				Duplicate bool `json:"duplicate"`
+			}
+			if assert.NoError(t, json.Unmarshal(raw, &resp)) {
+				dups[idx] = resp.Duplicate
+			}
+		}(i)
+	}
+	close(start1)
+	wg1.Wait()
+
+	applied, dupCount := 0, 0
+	for _, d := range dups {
+		if d {
+			dupCount++
+		} else {
+			applied++
+		}
+	}
+	require.Equal(t, 1, applied)
+	require.Equal(t, 19, dupCount)
+	var rowCount1 int
+	require.NoError(t, stack.pools.API.QueryRow(t.Context(), `SELECT COUNT(*) FROM payment_events WHERE order_id = $1`, order1).Scan(&rowCount1))
+	require.Equal(t, 1, rowCount1)
+
+	// Part 2: 20 parallel identical event_id replays on 1 order -> all 200, 1 payment_events row.
+	order2 := createOrder("wh-contention-same")
+	sameBody := []byte(fmt.Sprintf(`{"id":"evt-same-20","type":"payment.succeeded","data":{"order_id":"%s","amount":100}}`, order2))
+	sameSig := signWebhook(testWebhookSecret, time.Now().Unix(), sameBody)
+	start2 := make(chan struct{})
+	replayCodes := make([]int, n)
+	replayErrs := make([]error, n)
+	var wg2 sync.WaitGroup
+	for i := range n {
+		wg2.Go(func() {
+			<-start2
+			c, _, _, err := stack.doJSONErr(t.Context(), http.MethodPost, "/api/payments/webhook", "", map[string]string{"X-Signature": sameSig}, sameBody)
+			replayCodes[i] = c
+			replayErrs[i] = err
+		})
+	}
+	close(start2)
+	wg2.Wait()
+	for i := range n {
+		require.NoError(t, replayErrs[i])
+		require.Equal(t, http.StatusOK, replayCodes[i])
+	}
+
+	var rowCount2 int
+	require.NoError(t, stack.pools.API.QueryRow(t.Context(), `SELECT COUNT(*) FROM payment_events WHERE order_id = $1`, order2).Scan(&rowCount2))
+	require.Equal(t, 1, rowCount2)
+}
