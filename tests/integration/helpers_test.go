@@ -1,0 +1,95 @@
+package integration_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+)
+
+func (s *integrationStack) doJSONErr(ctx context.Context, method, path, bearer string, headers map[string]string, body any) (int, http.Header, []byte, error) {
+	var reader io.Reader
+	if body != nil {
+		switch v := body.(type) {
+		case []byte:
+			reader = bytes.NewReader(v)
+		case string:
+			reader = strings.NewReader(v)
+		default:
+			raw, err := json.Marshal(v)
+			if err != nil {
+				return 0, nil, nil, err
+			}
+			reader = bytes.NewReader(raw)
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, method, s.httpSrv.URL+path, reader)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	return resp.StatusCode, resp.Header.Clone(), respBody, nil
+}
+
+func (s *integrationStack) doJSON(t *testing.T, method, path, bearer string, headers map[string]string, body any) (int, http.Header, []byte) {
+	t.Helper()
+	code, hdr, raw, err := s.doJSONErr(t.Context(), method, path, bearer, headers, body)
+	require.NoError(t, err)
+	return code, hdr, raw
+}
+
+type seededActorsResp struct {
+	Riders []struct {
+		ID       uuid.UUID `json:"id"`
+		Token    string    `json:"token"`
+		Capacity int       `json:"capacity"`
+	} `json:"riders"`
+	Restaurants []struct {
+		ID    uuid.UUID `json:"id"`
+		Token string    `json:"token"`
+	} `json:"restaurants"`
+	Customers []struct {
+		ID    uuid.UUID `json:"id"`
+		Token string    `json:"token"`
+	} `json:"customers"`
+}
+
+func (s *integrationStack) seedActors(t *testing.T, riders, restaurants, customers, capacity int, lat, lng float64) seededActorsResp {
+	t.Helper()
+	status, _, raw := s.doJSON(t, http.MethodPost, "/api/eval/actors", "", nil, map[string]any{
+		"riders":         riders,
+		"restaurants":    restaurants,
+		"customers":      customers,
+		"rider_capacity": capacity,
+		"near":           map[string]float64{"lat": lat, "lng": lng},
+	})
+	require.Equal(t, http.StatusCreated, status, "seed actors failed: %s", string(raw))
+	var out seededActorsResp
+	require.NoError(t, json.Unmarshal(raw, &out))
+	return out
+}
+
+// signWebhook computes X-Signature independently in tests (never calling production helpers).
