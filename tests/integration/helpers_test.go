@@ -4,9 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -94,6 +99,14 @@ func (s *integrationStack) seedActors(t *testing.T, riders, restaurants, custome
 }
 
 // signWebhook computes X-Signature independently in tests (never calling production helpers).
+func signWebhook(secret string, ts int64, rawBody []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(strconv.FormatInt(ts, 10)))
+	mac.Write([]byte("."))
+	mac.Write(rawBody)
+	return fmt.Sprintf("t=%d,v1=%s", ts, hex.EncodeToString(mac.Sum(nil)))
+}
+
 type sseFrame struct {
 	ID    string
 	Event string
