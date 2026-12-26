@@ -231,3 +231,156 @@ func transitionStatus(t *testing.T, s *integrationStack, orderID uuid.UUID, tok,
 	})
 	require.Equal(t, http.StatusOK, code, "transition to %s failed: %s", status, string(raw))
 }
+
+func TestStage2BPickupAndBatchedAcceptRaceSerialized(t *testing.T) {
+	s := startStack(t, stackOpts{startRiver: false})
+	defer s.closeAndAssertNoLeaks(t)
+
+	actors := s.seedActors(t, 1, 2, 2, 2, 26.9124, 75.7873)
+	rider := actors.Riders[0]
+	rest1 := actors.Restaurants[0]
+	rest2 := actors.Restaurants[1]
+	cust1 := actors.Customers[0]
+	cust2 := actors.Customers[1]
+
+	_, err := s.pools.API.Exec(t.Context(), `UPDATE restaurants SET lat = 26.9124, lng = 75.7873 WHERE id = $1`, rest1.ID)
+	require.NoError(t, err)
+	_, err = s.pools.API.Exec(t.Context(), `UPDATE restaurants SET lat = 26.9137, lng = 75.7873 WHERE id = $1`, rest2.ID)
+	require.NoError(t, err)
+	postRiderLoc(t, s, rider.ID, rider.Token, 26.9120, 75.7873)
+
+	// O1 assigned to rider in READY status (active_orders=1); O2 has a PENDING batched offer.
+	o1 := uuid.New()
+	_, err = s.pools.API.Exec(t.Context(), `UPDATE riders SET active_orders = 1 WHERE id = $1`, rider.ID)
+	require.NoError(t, err)
+	_, err = s.pools.API.Exec(t.Context(), `
+		INSERT INTO orders (id, customer_id, restaurant_id, rider_id, status, payment_status, total_scaled, items, dropoff_lat, dropoff_lng, event_seq, paid_at, ready_at, assigned_at)
+		VALUES ($1, $2, $3, $4, 'READY', 'PAID', 20000, '[]'::jsonb, 26.9350, 75.7873, 3, clock_timestamp(), clock_timestamp(), clock_timestamp())
+	`, o1, cust1.ID, rest1.ID, rider.ID)
+	require.NoError(t, err)
+
+	o2 := uuid.New()
+	_, err = s.pools.API.Exec(t.Context(), `
+		INSERT INTO orders (id, customer_id, restaurant_id, status, payment_status, total_scaled, items, dropoff_lat, dropoff_lng, event_seq, paid_at, ready_at)
+		VALUES ($1, $2, $3, 'READY', 'PAID', 20000, '[]'::jsonb, 26.9365, 75.7873, 3, clock_timestamp(), clock_timestamp())
+	`, o2, cust2.ID, rest2.ID)
+	require.NoError(t, err)
+
+	offerID := uuid.New()
+	_, err = s.pools.API.Exec(t.Context(), `
+		INSERT INTO dispatch_offers (id, order_id, rider_id, attempt, status, is_batched, expires_at)
+		VALUES ($1, $2, $3, 1, 'PENDING', true, clock_timestamp() + INTERVAL '30 seconds')
+	`, offerID, o2, rider.ID)
+	require.NoError(t, err)
+
+	type statusResult struct {
+		code int
+		err  error
+	}
+	start := make(chan struct{})
+	pickupDone := make(chan statusResult, 1)
+	acceptDone := make(chan statusResult, 1)
+
+	go func() {
+		<-start
+		code, _, _, reqErr := s.doJSONErr(t.Context(), http.MethodPost, fmt.Sprintf("/api/orders/%s/status", o1), rider.Token, nil, map[string]string{"status": "PICKED_UP"})
+		pickupDone <- statusResult{code: code, err: reqErr}
+	}()
+	go func() {
+		<-start
+		code, _, _, reqErr := s.doJSONErr(t.Context(), http.MethodPost, fmt.Sprintf("/api/riders/%s/offers/%s/accept", rider.ID, offerID), rider.Token, nil, nil)
+		acceptDone <- statusResult{code: code, err: reqErr}
+	}()
+
+	close(start)
+	pickupRes := <-pickupDone
+	acceptRes := <-acceptDone
+	require.NoError(t, pickupRes.err)
+	require.NoError(t, acceptRes.err)
+	pickupCode := pickupRes.code
+	acceptCode := acceptRes.code
+	require.Equal(t, http.StatusOK, pickupCode)
+
+	if acceptCode == http.StatusConflict {
+		var routeCount int
+		require.NoError(t, s.pools.API.QueryRow(t.Context(),
+			`SELECT COUNT(*) FROM rider_routes WHERE rider_id = $1`, rider.ID).Scan(&routeCount))
+		assert.Equal(t, 0, routeCount)
+		return
+	}
+
+	require.Equal(t, http.StatusOK, acceptCode)
+	var stopsJSON []byte
+	require.NoError(t, s.pools.API.QueryRow(t.Context(),
+		`SELECT stops FROM rider_routes WHERE rider_id = $1`, rider.ID).Scan(&stopsJSON))
+	var stops []domain.RouteStop
+	require.NoError(t, json.Unmarshal(stopsJSON, &stops))
+	assert.Len(t, stops, 3, "O1 PICKUP stop must never remain in rider_routes after PICKED_UP")
+	for _, st := range stops {
+		assert.False(t, st.OrderID == o1 && st.Type == domain.RouteStopTypePickup,
+			"stale PICKUP stop for O1 must not exist in rider_routes")
+	}
+}
+
+func TestStage2BO1ReceivesLiveBatchedETAPushWhenO2Accepted(t *testing.T) {
+	s := startStack(t, stackOpts{startRiver: true})
+	defer s.closeAndAssertNoLeaks(t)
+
+	actors := s.seedActors(t, 1, 2, 2, 2, 26.9124, 75.7873)
+	rider := actors.Riders[0]
+	rest1 := actors.Restaurants[0]
+	rest2 := actors.Restaurants[1]
+	cust1 := actors.Customers[0]
+	cust2 := actors.Customers[1]
+
+	_, err := s.pools.API.Exec(t.Context(), `UPDATE restaurants SET lat = 26.9124, lng = 75.7873 WHERE id = $1`, rest1.ID)
+	require.NoError(t, err)
+	_, err = s.pools.API.Exec(t.Context(), `UPDATE restaurants SET lat = 26.9137, lng = 75.7873 WHERE id = $1`, rest2.ID)
+	require.NoError(t, err)
+	postRiderLoc(t, s, rider.ID, rider.Token, 26.9120, 75.7873)
+
+	// O1 assigned to rider (unbatched solo).
+	o1 := createPaidReadyOrder(t, s, cust1.ID, cust1.Token, rest1.ID, rest1.Token, 26.9350, 75.7873)
+	waitAndAcceptOffer(t, s, rider.ID, rider.Token, o1)
+
+	// Customer 1 opens live SSE stream and reads initial solo snapshot.
+	streamCtx, cancelStream := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelStream()
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, fmt.Sprintf("%s/api/orders/%s/track", s.httpSrv.URL, o1), nil)
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+cust1.Token)
+	req.Header.Set("Accept", "text/event-stream")
+
+	resp, err := s.client.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	reader := bufio.NewReader(resp.Body)
+	snapFrame, err := readNextSSEFrame(reader)
+	require.NoError(t, err)
+	var snapBody struct {
+		Kind       string `json:"kind"`
+		ETASeconds int    `json:"eta_seconds"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(snapFrame.Data), &snapBody))
+	require.Equal(t, "snapshot", snapBody.Kind)
+
+	// Now O2 is batched onto the same rider; O1's open SSE stream must immediately get a batched ETA tick.
+	o2 := createPaidReadyOrder(t, s, cust2.ID, cust2.Token, rest2.ID, rest2.Token, 26.9365, 75.7873)
+	waitAndAcceptOffer(t, s, rider.ID, rider.Token, o2)
+
+	tickFrame, err := readNextSSEFrame(reader)
+	require.NoError(t, err, "O1 SSE stream must receive live batched ETA update when O2 is batched")
+	require.Equal(t, "location_tick", tickFrame.Event)
+	require.Empty(t, tickFrame.ID)
+	var tickBody struct {
+		Kind       string `json:"kind"`
+		ETASeconds int    `json:"eta_seconds"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(tickFrame.Data), &tickBody))
+	assert.Equal(t, "location_tick", tickBody.Kind)
+	assert.Greater(t, tickBody.ETASeconds, snapBody.ETASeconds, "O1 batched ETA must reflect the added stop")
+	assert.NotContains(t, tickFrame.Data, o2.String(), "O1 SSE update must never leak paired order ID")
+	assert.NotContains(t, tickFrame.Data, "26.9365", "O1 SSE update must never leak paired dropoff")
+}
