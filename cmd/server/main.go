@@ -20,9 +20,13 @@ import (
 	"github.com/boobachad/mangodi/internal/config"
 	"github.com/boobachad/mangodi/internal/db"
 	"github.com/boobachad/mangodi/internal/dispatch"
+	"github.com/boobachad/mangodi/internal/eval"
 	"github.com/boobachad/mangodi/internal/httpapi"
 	"github.com/boobachad/mangodi/internal/jobs"
 	"github.com/boobachad/mangodi/internal/locations"
+	"github.com/boobachad/mangodi/internal/orders"
+	"github.com/boobachad/mangodi/internal/payments"
+	"github.com/boobachad/mangodi/internal/ratelimit"
 	"github.com/boobachad/mangodi/internal/support"
 	"github.com/boobachad/mangodi/internal/telemetry"
 	"github.com/boobachad/mangodi/internal/tracking"
@@ -216,11 +220,12 @@ func (a *app) newRiverClient() (*river.Client[pgx.Tx], error) {
 }
 
 func (a *app) buildHTTPServer() *httpapi.Server {
-	return httpapi.NewServer(httpapi.Deps{
+	srv := httpapi.NewServer(httpapi.Deps{
 		Logger:             a.logger,
 		Auth:               a.authSvc,
 		Metrics:            a.metrics,
 		OriginVerifySecret: a.cfg.OriginVerifySecret,
+		HealthCheck:        nil,
 		ReadyCheck: func(ctx context.Context) error {
 			if err := a.shutdownCtx.Err(); err != nil {
 				return fmt.Errorf("server shutting down: %w", err)
@@ -231,11 +236,79 @@ func (a *app) buildHTTPServer() *httpapi.Server {
 			return a.redis.Ping(ctx).Err()
 		},
 	})
+
+	limiter := ratelimit.NewLimiter(a.redis, ratelimit.Config{
+		APIRPM: a.cfg.RateLimitAPIRPM,
+	}, a.logger)
+	srv.API.UseMiddleware(limiter.HumaMiddleware(srv.API, a.authSvc))
+
+	orders.NewHandler(orders.Deps{
+		Pool:         a.pools.API,
+		RiverClient:  a.riverClient,
+		Auth:         a.authSvc,
+		Publisher:    a.publisher,
+		RiderLocator: a.locationSvc,
+		Logger:       a.logger,
+	}).Register(srv.API)
+
+	payments.NewHandler(payments.Deps{
+		Pool:          a.pools.API,
+		WebhookSecret: a.cfg.PaymentWebhookSecret,
+		Publisher:     a.publisher,
+		RiderLocator:  a.locationSvc,
+		Logger:        a.logger,
+	}).Register(srv.API)
+
+	locations.NewHandler(a.locationSvc, a.authSvc, a.logger).Register(srv.API)
+	tracking.NewHandler(tracking.Deps{
+		Pool:         a.pools.API,
+		Subscriber:   a.subscriber,
+		RiderLocator: a.locationSvc,
+		Auth:         a.authSvc,
+		Metrics:      a.metrics,
+		Logger:       a.logger,
+		ShutdownCtx:  a.shutdownCtx,
+	}).Register(srv.API)
+
+	dispatchHandler := dispatch.NewHandler(a.pools.API, a.redis, a.authSvc, a.locationSvc, a.publisher, a.metrics, a.logger)
+	dispatchHandler.SetRiverClient(a.riverClient)
+	dispatchHandler.Register(srv.API)
+
+	support.NewHandler(a.pools.API, a.authSvc, a.locationSvc, a.supportLLMs, a.metrics, a.logger).Register(srv.API)
+
+	if a.cfg.EnableEvalHooks {
+		evalHandler := eval.NewHandler(a.pools.API, a.redis, a.authSvc, a.metrics, a.logger)
+		evalHandler.Register(srv.API)
+	}
+
+	return srv
 }
 
+// gracefulDrain cancels SSE/PubSub first, then drains HTTP, stops River, and closes storage.
 func (a *app) gracefulDrain() {
+	// Cancel shared shutdownCtx first so active SSE streams exit.
 	a.cancelApp()
+
+	// Drain in-flight HTTP requests.
+	httpCtx, httpCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer httpCancel()
+	if err := a.httpServer.Shutdown(httpCtx); err != nil {
+		a.logger.Warn("http server graceful shutdown timed out; forcing close", slog.String("error", err.Error()))
+		if closeErr := a.httpServer.Close(); closeErr != nil {
+			a.logger.Error("http server force close error", slog.String("error", closeErr.Error()))
+		}
+	}
+
+	// Drain in-flight River workers.
+	riverCtx, riverCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer riverCancel()
+	if err := a.riverClient.Stop(riverCtx); err != nil {
+		a.logger.Error("river client stop error", slog.String("error", err.Error()))
+	}
+
+	// Close PostgreSQL pools and Redis client last.
 	a.closeStorage()
+	a.logger.Info("graceful drain complete")
 }
 
 func (a *app) closeStorage() {
