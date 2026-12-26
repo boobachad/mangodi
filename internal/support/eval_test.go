@@ -106,6 +106,127 @@ func TestSupportEval(t *testing.T) {
 		return rec.Code, out.Provider, out.DelayReason
 	})
 
+	record(5, "DelayReason_ON_TRACK", func(t *testing.T) (int, string, string) {
+		rec, out := callSupportAsk(t, env, nil, telemetry.NewMetrics(), actors.customerTok, map[string]any{
+			"order_id": onTrackOrder.String(),
+			"question": "Is my food on time?",
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "ON_TRACK", out.DelayReason)
+		require.Equal(t, "ACCEPTED", out.Status)
+		require.NotEmpty(t, out.Evidence)
+		return rec.Code, out.Provider, out.DelayReason
+	})
+
+	record(6, "DelayReason_PAYMENT_PENDING", func(t *testing.T) (int, string, string) {
+		orderID := seedEvalOrder(t, env, evalOrderSeed{
+			customerID:    actors.customerID,
+			restaurantID:  actors.restID,
+			status:        domain.OrderStatusPlaced,
+			paymentStatus: domain.PaymentStatusPending,
+		})
+		rec, out := callSupportAsk(t, env, nil, telemetry.NewMetrics(), actors.customerTok, map[string]any{
+			"order_id": orderID.String(),
+			"question": "Why has the restaurant not started?",
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "PAYMENT_PENDING", out.DelayReason)
+		return rec.Code, out.Provider, out.DelayReason
+	})
+
+	record(7, "DelayReason_KITCHEN_PREP_OVERDUE", func(t *testing.T) (int, string, string) {
+		paidAt := now.Add(-20 * time.Minute)
+		orderID := seedEvalOrder(t, env, evalOrderSeed{
+			customerID:    actors.customerID,
+			restaurantID:  actors.restID,
+			status:        domain.OrderStatusAccepted,
+			paymentStatus: domain.PaymentStatusPaid,
+			createdAt:     now.Add(-22 * time.Minute),
+			paidAt:        &paidAt,
+		})
+		rec, out := callSupportAsk(t, env, nil, telemetry.NewMetrics(), actors.customerTok, map[string]any{
+			"order_id": orderID.String(),
+			"question": "Why is it still preparing?",
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "KITCHEN_PREP_OVERDUE", out.DelayReason)
+		return rec.Code, out.Provider, out.DelayReason
+	})
+
+	record(8, "DelayReason_NO_NEARBY_RIDERS", func(t *testing.T) (int, string, string) {
+		readyAt := now.Add(-2 * time.Minute)
+		orderID := seedEvalOrder(t, env, evalOrderSeed{
+			customerID:    actors.customerID,
+			restaurantID:  actors.restID,
+			status:        domain.OrderStatusReady,
+			paymentStatus: domain.PaymentStatusPaid,
+			readyAt:       &readyAt,
+		})
+		rec, out := callSupportAsk(t, env, nil, telemetry.NewMetrics(), actors.customerTok, map[string]any{
+			"order_id": orderID.String(),
+			"question": "Why is no rider assigned?",
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "NO_NEARBY_RIDERS", out.DelayReason)
+		return rec.Code, out.Provider, out.DelayReason
+	})
+
+	record(9, "DelayReason_RIDER_OFFER_TIMEOUT", func(t *testing.T) (int, string, string) {
+		readyAt := now.Add(-4 * time.Minute)
+		orderID := seedEvalOrder(t, env, evalOrderSeed{
+			customerID:    actors.customerID,
+			restaurantID:  actors.restID,
+			offerRiderID:  actors.riderID,
+			status:        domain.OrderStatusReady,
+			paymentStatus: domain.PaymentStatusPaid,
+			readyAt:       &readyAt,
+			expiredOffers: 2,
+		})
+		rec, out := callSupportAsk(t, env, nil, telemetry.NewMetrics(), actors.customerTok, map[string]any{
+			"order_id": orderID.String(),
+			"question": "Why is dispatch taking so long?",
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "RIDER_OFFER_TIMEOUT", out.DelayReason)
+		return rec.Code, out.Provider, out.DelayReason
+	})
+
+	record(10, "DelayReason_TRANSIT_DELAY", func(t *testing.T) (int, string, string) {
+		pickedAt := now.Add(-45 * time.Minute)
+		orderID := seedEvalOrder(t, env, evalOrderSeed{
+			customerID:    actors.customerID,
+			restaurantID:  actors.restID,
+			riderID:       &actors.riderID,
+			status:        domain.OrderStatusPickedUp,
+			paymentStatus: domain.PaymentStatusPaid,
+			pickedUpAt:    &pickedAt,
+		})
+		rec, out := callSupportAsk(t, env, nil, telemetry.NewMetrics(), actors.customerTok, map[string]any{
+			"order_id": orderID.String(),
+			"question": "Why is the rider delayed?",
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "TRANSIT_DELAY", out.DelayReason)
+		return rec.Code, out.Provider, out.DelayReason
+	})
+
+	record(11, "DelayReason_CANCELLED", func(t *testing.T) (int, string, string) {
+		orderID := seedEvalOrder(t, env, evalOrderSeed{
+			customerID:    actors.customerID,
+			restaurantID:  actors.restID,
+			status:        domain.OrderStatusCancelled,
+			paymentStatus: domain.PaymentStatusPending,
+		})
+		rec, out := callSupportAsk(t, env, nil, telemetry.NewMetrics(), actors.customerTok, map[string]any{
+			"order_id": orderID.String(),
+			"question": "What happened to my order?",
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, "CANCELLED", out.DelayReason)
+		require.Equal(t, 0, out.ETASeconds)
+		return rec.Code, out.Provider, out.DelayReason
+	})
+
 	passed := 0
 	var sb strings.Builder
 	sb.WriteString("\n=== GROUNDED AI SUPPORT EVAL SCORECARD ===\n")
@@ -121,6 +242,6 @@ func TestSupportEval(t *testing.T) {
 	fmt.Fprintf(&sb, "=== SCORE: %d/%d ===\n", passed, len(results))
 	t.Log(sb.String())
 
-	require.Len(t, results, 4, "eval suite must contain exactly 4 cases")
-	require.Equal(t, 4, passed, "all 4 eval cases must pass")
+	require.Len(t, results, 11, "eval suite must contain exactly 11 cases")
+	require.Equal(t, 11, passed, "all 11 eval cases must pass")
 }
