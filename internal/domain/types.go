@@ -93,6 +93,19 @@ func (o OfferStatus) Valid() bool {
 	return false
 }
 
+type DelayReason string
+
+const (
+	DelayReasonOnTrack            DelayReason = "ON_TRACK"
+	DelayReasonPaymentPending     DelayReason = "PAYMENT_PENDING"
+	DelayReasonKitchenPrepOverdue DelayReason = "KITCHEN_PREP_OVERDUE"
+	DelayReasonNoNearbyRiders     DelayReason = "NO_NEARBY_RIDERS"
+	DelayReasonOfferPending       DelayReason = "OFFER_PENDING"
+	DelayReasonRiderOfferTimeout  DelayReason = "RIDER_OFFER_TIMEOUT"
+	DelayReasonTransitDelay       DelayReason = "TRANSIT_DELAY"
+	DelayReasonCancelled          DelayReason = "CANCELLED"
+)
+
 type TrackEventKind string
 
 const (

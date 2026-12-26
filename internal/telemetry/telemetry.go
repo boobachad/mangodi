@@ -15,26 +15,28 @@ type ctxKeyRequestID struct{}
 
 // Metrics holds per-instance atomic observability counters with zero domain state.
 type Metrics struct {
-	OffersCreated     atomic.Int64
-	OffersExpired     atomic.Int64
-	Accept409Expired  atomic.Int64
-	Accept409Assigned atomic.Int64
-	Accept409Capacity atomic.Int64
-	ActiveSSEStreams  atomic.Int64
-	IdleHTTPConns     atomic.Int64
+	OffersCreated        atomic.Int64
+	OffersExpired        atomic.Int64
+	Accept409Expired     atomic.Int64
+	Accept409Assigned    atomic.Int64
+	Accept409Capacity    atomic.Int64
+	SupportFallbackCount atomic.Int64
+	ActiveSSEStreams     atomic.Int64
+	IdleHTTPConns        atomic.Int64
 
 	connStates sync.Map
 }
 
 type MetricsSnapshot struct {
-	OffersCreated     int64 `json:"offers_created"`
-	OffersExpired     int64 `json:"offers_expired"`
-	Accept409Expired  int64 `json:"accept_409_expired"`
-	Accept409Assigned int64 `json:"accept_409_assigned"`
-	Accept409Capacity int64 `json:"accept_409_capacity"`
-	ActiveSSEStreams  int64 `json:"active_sse_streams"`
-	IdleHTTPConns     int64 `json:"idle_http_conns"`
-	Goroutines        int   `json:"goroutines"`
+	OffersCreated        int64 `json:"offers_created"`
+	OffersExpired        int64 `json:"offers_expired"`
+	Accept409Expired     int64 `json:"accept_409_expired"`
+	Accept409Assigned    int64 `json:"accept_409_assigned"`
+	Accept409Capacity    int64 `json:"accept_409_capacity"`
+	SupportFallbackCount int64 `json:"support_fallback_count"`
+	ActiveSSEStreams     int64 `json:"active_sse_streams"`
+	IdleHTTPConns        int64 `json:"idle_http_conns"`
+	Goroutines           int   `json:"goroutines"`
 }
 
 func NewMetrics() *Metrics {
@@ -65,14 +67,15 @@ func (m *Metrics) TrackConnState(conn net.Conn, state http.ConnState) {
 
 func (m *Metrics) Snapshot() MetricsSnapshot {
 	return MetricsSnapshot{
-		OffersCreated:     m.OffersCreated.Load(),
-		OffersExpired:     m.OffersExpired.Load(),
-		Accept409Expired:  m.Accept409Expired.Load(),
-		Accept409Assigned: m.Accept409Assigned.Load(),
-		Accept409Capacity: m.Accept409Capacity.Load(),
-		ActiveSSEStreams:  m.ActiveSSEStreams.Load(),
-		IdleHTTPConns:     m.IdleHTTPConns.Load(),
-		Goroutines:        runtime.NumGoroutine(),
+		OffersCreated:        m.OffersCreated.Load(),
+		OffersExpired:        m.OffersExpired.Load(),
+		Accept409Expired:     m.Accept409Expired.Load(),
+		Accept409Assigned:    m.Accept409Assigned.Load(),
+		Accept409Capacity:    m.Accept409Capacity.Load(),
+		SupportFallbackCount: m.SupportFallbackCount.Load(),
+		ActiveSSEStreams:     m.ActiveSSEStreams.Load(),
+		IdleHTTPConns:        m.IdleHTTPConns.Load(),
+		Goroutines:           runtime.NumGoroutine(),
 	}
 }
 

@@ -31,7 +31,7 @@ func TestRateLimitMiddlewarePropagatesVerifiedClaimsToContext(t *testing.T) {
 	runCheck := func(t *testing.T, client *redis.Client) {
 		t.Helper()
 		srv := httpapi.NewServer(httpapi.Deps{Auth: env.authSvc})
-		limiter := ratelimit.NewLimiter(client, ratelimit.Config{APIRPM: 600}, nil)
+		limiter := ratelimit.NewLimiter(client, ratelimit.Config{APIRPM: 600, LocationRPM: 60, SupportRPM: 30}, nil)
 		srv.API.UseMiddleware(limiter.HumaMiddleware(srv.API, env.authSvc))
 
 		var gotClaims auth.Claims

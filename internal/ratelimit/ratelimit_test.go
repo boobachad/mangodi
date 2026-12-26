@@ -77,7 +77,7 @@ func TestRateLimiter_SameMillisecondBurstAndPositiveTTL(t *testing.T) {
 	env := setupTestEnv(t)
 
 	logger := telemetry.NewLogger(io.Discard)
-	limiter := ratelimit.NewLimiter(env.redis, ratelimit.Config{APIRPM: 5, LocationRPM: 60}, logger)
+	limiter := ratelimit.NewLimiter(env.redis, ratelimit.Config{APIRPM: 5, LocationRPM: 60, SupportRPM: 30}, logger)
 
 	actorID := uuid.New()
 	const workers = 20
@@ -140,6 +140,7 @@ func TestRateLimiter_HumaMiddleware_PerActorIsolationHeadersAndExemptions(t *tes
 	limiter := ratelimit.NewLimiter(env.redis, ratelimit.Config{
 		APIRPM:      2,
 		LocationRPM: 3,
+		SupportRPM:  1,
 	}, logger)
 	srv.API.UseMiddleware(limiter.HumaMiddleware(srv.API, env.authSvc))
 
@@ -161,6 +162,7 @@ func TestRateLimiter_HumaMiddleware_PerActorIsolationHeadersAndExemptions(t *tes
 	}
 	registerOK("test-orders", http.MethodGet, "/api/orders")
 	registerOK("test-location", http.MethodPost, "/api/riders/{id}/location")
+	registerOK("test-support", http.MethodPost, "/api/support/ask")
 	registerOK("test-webhook", http.MethodPost, "/api/payments/webhook")
 
 	actorA := uuid.New()
@@ -204,6 +206,9 @@ func TestRateLimiter_HumaMiddleware_PerActorIsolationHeadersAndExemptions(t *tes
 	require.Equal(t, string(domain.ErrCodeRateLimited), errBody.Error.Code)
 
 	require.Equal(t, http.StatusOK, doReq(http.MethodGet, "/api/orders", tokenB).Code)
+
+	require.Equal(t, http.StatusOK, doReq(http.MethodPost, "/api/support/ask", tokenA).Code)
+	require.Equal(t, http.StatusTooManyRequests, doReq(http.MethodPost, "/api/support/ask", tokenA).Code)
 
 	locPath := "/api/riders/" + actorA.String() + "/location"
 	require.Equal(t, http.StatusOK, doReq(http.MethodPost, locPath, tokenA).Code)

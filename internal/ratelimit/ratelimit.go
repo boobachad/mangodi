@@ -21,9 +21,11 @@ import (
 const (
 	GroupAPI      = "api"
 	GroupLocation = "location"
+	GroupSupport  = "support"
 
 	defaultAPIRPM      = 600
 	defaultLocationRPM = 60
+	defaultSupportRPM  = 30
 	defaultWindow      = time.Minute
 	redisOpTimeout     = 250 * time.Millisecond
 )
@@ -66,6 +68,7 @@ return {0, 0, retry_sec, reset_sec}
 type Config struct {
 	APIRPM      int
 	LocationRPM int
+	SupportRPM  int
 	Window      time.Duration
 }
 
@@ -90,6 +93,9 @@ func NewLimiter(rdb *redis.Client, cfg Config, logger *slog.Logger) *Limiter {
 	}
 	if cfg.LocationRPM <= 0 {
 		cfg.LocationRPM = defaultLocationRPM
+	}
+	if cfg.SupportRPM <= 0 {
+		cfg.SupportRPM = defaultSupportRPM
 	}
 	if cfg.Window <= 0 {
 		cfg.Window = defaultWindow
@@ -205,6 +211,9 @@ func (m *humaRateLimitMiddleware) Handle(hctx huma.Context, next func(huma.Conte
 func (l *Limiter) classifyRoute(path string) (string, int) {
 	if strings.HasPrefix(path, "/api/riders/") && strings.HasSuffix(path, "/location") {
 		return GroupLocation, l.cfg.LocationRPM
+	}
+	if path == "/api/support/ask" {
+		return GroupSupport, l.cfg.SupportRPM
 	}
 	return GroupAPI, l.cfg.APIRPM
 }
