@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/boobachad/mangodi/internal/auth"
+	"github.com/boobachad/mangodi/internal/config"
 	"github.com/boobachad/mangodi/internal/db"
 	"github.com/boobachad/mangodi/internal/domain"
 	"github.com/boobachad/mangodi/internal/httpapi"
@@ -56,6 +57,44 @@ func NewHandler(
 	}
 }
 
+func BuildProviders(ctx context.Context, cfg config.Config, logger *slog.Logger) []ChatClient {
+	clients := make([]ChatClient, 0, len(cfg.LLMChain))
+	for _, entry := range cfg.LLMChain {
+		if entry == ProviderDeterministic {
+			return clients
+		}
+		if c := buildSingleProvider(ctx, entry, cfg, logger); c != nil {
+			clients = append(clients, c)
+		}
+	}
+	return clients
+}
+
+func buildSingleProvider(ctx context.Context, entry string, cfg config.Config, logger *slog.Logger) ChatClient {
+	switch entry {
+	case ProviderBedrock:
+		bc, err := NewBedrockClient(ctx, cfg.AWSRegion, cfg.BedrockModelID, logger)
+		if err != nil {
+			if logger != nil {
+				logger.WarnContext(ctx, "bedrock client init failed, skipping", slog.String("error", err.Error()))
+			}
+			return nil
+		}
+		return bc
+	case ProviderGroq:
+		return newOpenAIIfKeyed(ProviderGroq, cfg.GroqAPIKey, logger)
+	default:
+		return nil
+	}
+}
+
+func newOpenAIIfKeyed(provider, apiKey string, logger *slog.Logger) ChatClient {
+	if apiKey == "" {
+		return nil
+	}
+	return NewOpenAIClient(OpenAIConfig{Provider: provider, APIKey: apiKey}, logger)
+}
+
 type askSupportInput struct {
 	Authorization string `header:"Authorization"`
 	RawBody       []byte
@@ -75,12 +114,16 @@ type askSupportOutput struct {
 
 func (h *Handler) Register(api huma.API) {
 	huma.Register(api, huma.Operation{
-		OperationID: "support-ask",
-		Method:      http.MethodPost,
-		Path:        "/api/support/ask",
-		Summary:     "Grounded order support query",
-		Tags:        []string{"Support"},
+		OperationID:  "support-ask",
+		Method:       http.MethodPost,
+		Path:         "/api/support/ask",
+		Summary:      "Grounded order support query",
+		Tags:         []string{"Support"},
+		MaxBodyBytes: maxSupportBodyBytes,
 	}, h.handleAsk)
+	if pathItem := api.OpenAPI().Paths["/api/support/ask"]; pathItem != nil && pathItem.Post != nil {
+		pathItem.Post.RequestBody = askSupportRequestBody()
+	}
 }
 
 func (h *Handler) handleAsk(ctx context.Context, in *askSupportInput) (*askSupportOutput, error) {
@@ -373,7 +416,8 @@ func computeRemainingPrep(status domain.OrderStatus, avgPrep int, _ *time.Time, 
 }
 
 const (
-	llmChainTimeout = 12 * time.Second
+	llmChainTimeout     = 12 * time.Second
+	maxSupportBodyBytes = 64 << 10
 )
 
 func (h *Handler) generateGroundedAnswer(ctx context.Context, question string, snap OrderSnapshot) (string, string) {
@@ -435,4 +479,22 @@ func (h *Handler) tryProvider(
 		return "", "", false
 	}
 	return res.Answer, name, true
+}
+
+func askSupportRequestBody() *huma.RequestBody {
+	return &huma.RequestBody{
+		Required: true,
+		Content: map[string]*huma.MediaType{
+			"application/json": {
+				Schema: &huma.Schema{
+					Type: huma.TypeObject,
+					Properties: map[string]*huma.Schema{
+						"order_id": {Type: huma.TypeString, Format: "uuid"},
+						"question": {Type: huma.TypeString},
+					},
+					Required: []string{"question"},
+				},
+			},
+		},
+	}
 }
