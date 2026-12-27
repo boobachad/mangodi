@@ -2,6 +2,8 @@
 
 Food-delivery backend written in Go 1.27 with PostgreSQL 16, Redis 7, River transactional queues, SSE live tracking, and a grounded AI support endpoint (Amazon Bedrock with Groq failover and deterministic fallback).
 
+- **Live API:** `https://djfggc21aqzb4.cloudfront.net` (OpenAPI docs: [`/docs`](https://djfggc21aqzb4.cloudfront.net/docs), health: [`/healthz`](https://djfggc21aqzb4.cloudfront.net/healthz))
+
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for system diagrams, schema details, and design trade-offs.
 
 ## Setup
